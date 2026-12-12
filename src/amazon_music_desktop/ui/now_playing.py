@@ -14,8 +14,10 @@ class _Bars(QWidget):
         self.setFixedHeight(24)
         self._phase = 0
         self._timer = QTimer(self)
+        self._timer.setInterval(120)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(120)
+        # Not started at construction: bars animate only while playing
+        # (set_active), instead of from the first paint.
 
     def set_active(self, active: bool) -> None:
         if active and not self._timer.isActive():
@@ -62,8 +64,9 @@ class NowPlayingWidget(QWidget):
         self.bars = _Bars()
         layout.addWidget(self.bars)
 
-    def set_track(self, title: str):
+    def set_track(self, title: str, artist: str = ""):
         self.label.setText(title or "Not playing")
+        self.sub.setText(artist or "")
 
     def set_playing(self, playing: bool):
         self.bars.set_active(bool(playing))

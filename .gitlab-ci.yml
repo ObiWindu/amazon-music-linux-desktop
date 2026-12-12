@@ -23,7 +23,7 @@ unit-tests:
   image: python:3.12
   script:
     - pip install pytest pytest-qt pyside6
-    - python -m pytest tests/unit tests/security -q
+    - python -m pytest tests/unit tests/security tests/packaging -q
 
 integration-tests:
   stage: test
@@ -34,22 +34,54 @@ integration-tests:
     - pip install pytest pytest-qt pyside6
     - xvfb-run -a python -m pytest tests/integration -q
 
+# Package builds stage a source tarball and build from an extracted tree,
+# mirroring .github/workflows/release.yml. rpmbuild/dpkg-buildpackage do
+# not operate directly on the packaging/ snippets in-place.
+
 build-rpm:
   stage: build
   image: fedora:44
   script:
-    - dnf install -y rpm-build python3 python3-pyside6 qt6-qtwebengine
-    - rpmbuild -ba packaging/rpm/amazon-music-desktop.spec
+    - dnf install -y rpm-build python3 python3-devel tar
+    - VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+    - mkdir -p dist rpmbuild/{SPECS,SOURCES,RPMS,SRPMS}
+    - tar --exclude=.git --exclude=dist --exclude=rpmbuild --exclude='packaging/arch/*.tar.gz' --exclude='packaging/arch/*.pkg.tar.*' --exclude='packaging/arch/src' --exclude='packaging/arch/pkg' -czf "dist/amazon-music-desktop-$VERSION.tar.gz" --transform "s|^|amazon-music-desktop-$VERSION/|" .
+    - cp packaging/rpm/amazon-music-desktop.spec rpmbuild/SPECS/
+    - cp "dist/amazon-music-desktop-$VERSION.tar.gz" rpmbuild/SOURCES/
+    - rpmbuild -ba rpmbuild/SPECS/amazon-music-desktop.spec
   artifacts:
     paths:
-      - RPMS/
+      - rpmbuild/RPMS/
 
 build-deb:
   stage: build
   image: ubuntu:24.04
   script:
-    - apt-get update && apt-get install -y build-essential debhelper python3 python3-pyside6
-    - cd packaging/debian && dpkg-buildpackage -us -uc -b
+    - apt-get update && apt-get install -y debhelper tar
+    - VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+    - mkdir -p dist build
+    - tar --exclude=.git --exclude=dist --exclude=build --exclude='packaging/arch/*.tar.gz' --exclude='packaging/arch/*.pkg.tar.*' --exclude='packaging/arch/src' --exclude='packaging/arch/pkg' -czf "dist/amazon-music-desktop-$VERSION.tar.gz" --transform "s|^|amazon-music-desktop-$VERSION/|" .
+    - tar -xzf "dist/amazon-music-desktop-$VERSION.tar.gz" -C build --strip-components=1
+    - cp -r build/packaging/debian build/debian
+    - cd build && dpkg-buildpackage -us -uc -b
+    - cp ../*.deb .
   artifacts:
     paths:
       - "*.deb"
+
+build-arch:
+  stage: build
+  image: archlinux/archlinux:latest
+  script:
+    - pacman -Syu --noconfirm --needed base-devel python pyside6 qt6-webengine tar
+    - VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+    - mkdir -p dist build
+    - tar --exclude=.git --exclude=dist --exclude=build --exclude='packaging/arch/*.tar.gz' --exclude='packaging/arch/*.pkg.tar.*' --exclude='packaging/arch/src' --exclude='packaging/arch/pkg' -czf "dist/amazon-music-desktop-$VERSION.tar.gz" --transform "s|^|amazon-music-desktop-$VERSION/|" .
+    - tar -xzf "dist/amazon-music-desktop-$VERSION.tar.gz" -C build --strip-components=1
+    - cp "dist/amazon-music-desktop-$VERSION.tar.gz" build/packaging/arch/
+    # makepkg refuses to run as root (the container default user).
+    - useradd -m builder && chown -R builder build
+    - su builder -c 'cd "$1/packaging/arch" && makepkg --noconfirm' _ "$PWD/build"
+  artifacts:
+    paths:
+      - build/packaging/arch/*.pkg.tar.*

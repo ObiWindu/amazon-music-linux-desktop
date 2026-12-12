@@ -9,6 +9,7 @@ desktop never holds an independent, contradictory playback state.
 
 from __future__ import annotations
 
+import math
 from typing import Any, cast
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
@@ -214,7 +215,7 @@ class MprisPlayerAdaptor(QDBusAbstractAdaptor):
 
     def _set_loop_status(self, value: str) -> None:
         if value in ("None", "Track", "Playlist"):
-            self._service.loop_status = value
+            self._service.set_loop_status(value)
             self._service.properties_changed(
                 MPRIS_PLAYER_INTERFACE, {"LoopStatus": value}
             )
@@ -229,7 +230,7 @@ class MprisPlayerAdaptor(QDBusAbstractAdaptor):
         return self._service.shuffle
 
     def _set_shuffle(self, value: bool) -> None:
-        self._service.shuffle = bool(value)
+        self._service.set_shuffle(bool(value))
         self._service.properties_changed(
             MPRIS_PLAYER_INTERFACE, {"Shuffle": self._service.shuffle}
         )
@@ -241,7 +242,13 @@ class MprisPlayerAdaptor(QDBusAbstractAdaptor):
         return self._service.volume
 
     def _set_volume(self, value: float) -> None:
-        self._service.volume = max(0.0, min(1.0, float(value)))
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return
+        if math.isnan(numeric) or math.isinf(numeric):
+            return
+        self._service.volume = max(0.0, min(1.0, numeric))
         self._service.set_volume(self._service.volume)
         self._service.properties_changed(
             MPRIS_PLAYER_INTERFACE, {"Volume": self._service.volume}
@@ -414,6 +421,79 @@ class MprisService(QObject):
         except Exception as exc:
             log.warning("MPRIS volume change failed: %s", exc)
 
+    # --- page toggle state (shuffle / repeat) -----------------------------
+    # The page player is the authority: MPRIS setters forward a toggle only
+    # when the desired state differs from the page state the native bar is
+    # currently mirroring, and sync_state() (fed by the 1 Hz page probe)
+    # corrects the local mirror whenever the page disagrees — a missed
+    # click therefore never leaves a claimed mode the page did not take.
+
+    def _page_toggle_state(self, attr: str) -> bool | None:
+        bar = getattr(self._window, "player_bar", None)
+        btn = getattr(bar, attr, None)
+        if btn is None:
+            return None
+        try:
+            return bool(btn.isChecked())
+        except Exception:
+            return None
+
+    def _forward_toggle(self, action: str, desired: bool, current: bool | None) -> None:
+        if current is not None and bool(desired) == bool(current):
+            return
+        window = self._window
+        if window is None:
+            return
+        try:
+            window._player_js(action)
+        except Exception as exc:
+            log.warning("MPRIS %s forward failed: %s", action, exc)
+
+    def set_shuffle(self, value: bool) -> None:
+        self._forward_toggle("shuffle", bool(value), self._page_toggle_state("shuffle_btn"))
+        self.shuffle = bool(value)
+
+    def set_loop_status(self, value: str) -> None:
+        desired = value in ("Track", "Playlist")
+        current = self._page_toggle_state("repeat_btn")
+        if current is None:
+            current = self.loop_status != "None"
+        self._forward_toggle("repeat", desired, current)
+        self.loop_status = value
+
+    def sync_state(
+        self,
+        *,
+        shuffle: bool | None = None,
+        repeat: bool | None = None,
+        volume: float | None = None,
+    ) -> None:
+        """Adopt page-probe evidence; emit PropertiesChanged only on change."""
+        changed: dict[str, Any] = {}
+        if shuffle is not None and bool(shuffle) != self.shuffle:
+            self.shuffle = bool(shuffle)
+            changed["Shuffle"] = self.shuffle
+        if repeat is not None:
+            if repeat:
+                desired = self.loop_status if self.loop_status != "None" else "Playlist"
+            else:
+                desired = "None"
+            if desired != self.loop_status:
+                self.loop_status = desired
+                changed["LoopStatus"] = desired
+        if volume is not None:
+            try:
+                clamped = max(0.0, min(1.0, float(volume)))
+            except (TypeError, ValueError):
+                clamped = None
+            if clamped is not None and math.isnan(clamped):
+                clamped = None
+            if clamped is not None and abs(clamped - self.volume) > 1e-9:
+                self.volume = clamped
+                changed["Volume"] = clamped
+        if changed:
+            self.properties_changed(MPRIS_PLAYER_INTERFACE, changed)
+
     def seek_by(self, seconds: float) -> None:
         window = self._window
         if window is None:
@@ -434,7 +514,7 @@ class MprisService(QObject):
         total = self.duration
         if total <= 0:
             return
-        if trackid is not None and f"{MPRIS_OBJECT_PATH}/track{self._trackid}" not in str(trackid):
+        if trackid is not None and str(trackid).strip() != f"{MPRIS_OBJECT_PATH}/track{self._trackid}":
             log.debug("MPRIS SetPosition for a stale track ignored")
             return
         target = max(0.0, min(total, seconds))

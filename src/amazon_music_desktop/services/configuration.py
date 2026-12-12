@@ -7,7 +7,9 @@ credentials, cookies, tokens, or DRM license data.
 from __future__ import annotations
 
 import json
+import math
 import os
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -51,16 +53,66 @@ class AppConfig:
     download_dir: str | None = None
     last_url: str | None = None
 
+    @staticmethod
+    def _coerce_int(value: Any, default: int, lo: int, hi: int) -> int:
+        if isinstance(value, bool):
+            return default
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(numeric):
+            return default
+        return max(lo, min(hi, int(numeric)))
+
+    @staticmethod
+    def _coerce_optional_int(value: Any) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(numeric):
+            return None
+        return max(-16384, min(16384, int(numeric)))
+
     def validate(self) -> AppConfig:
-        if self.region not in REGION_URLS:
+        if not isinstance(self.region, str) or self.region not in REGION_URLS:
             self.region = "fr"
-        if not self.homepage_url or not self.homepage_url.startswith("https://"):
+        if (
+            not isinstance(self.homepage_url, str)
+            or not self.homepage_url
+            or not self.homepage_url.startswith("https://")
+        ):
             self.homepage_url = REGION_URLS.get(self.region, REGION_URLS["fr"])
         # keep region/homepage consistent when region changed but url is a default
         if self.homepage_url in REGION_URLS.values() and self.region in REGION_URLS:
             self.homepage_url = REGION_URLS[self.region]
-        self.window_width = max(self.window_width, 640)
-        self.window_height = max(self.window_height, 480)
+        self.window_width = self._coerce_int(self.window_width, 1280, 640, 16384)
+        self.window_height = self._coerce_int(self.window_height, 800, 480, 16384)
+        self.window_x = self._coerce_optional_int(self.window_x)
+        self.window_y = self._coerce_optional_int(self.window_y)
+        for flag in ("tray_enabled", "minimize_to_tray", "media_keys_enabled", "developer_diagnostics"):
+            if not isinstance(getattr(self, flag), bool):
+                setattr(self, flag, bool(getattr(self, flag)))
+        if self.download_dir:
+            if isinstance(self.download_dir, str):
+                cleaned = self.download_dir.strip()
+                if cleaned:
+                    path = Path(cleaned).expanduser()
+                    if not path.is_absolute():
+                        path = Path.home() / path
+                    self.download_dir = str(path)
+                else:
+                    self.download_dir = None
+            else:
+                self.download_dir = None
+        if self.last_url and (
+            not isinstance(self.last_url, str)
+            or not (self.last_url.startswith("https://") or self.last_url == "about:blank")
+        ):
+            self.last_url = None
         if self.theme not in {"system", "light", "dark"}:
             self.theme = "system"
         if self.diagnostics_verbosity not in {"info", "debug"}:
@@ -118,11 +170,30 @@ class ConfigService:
         return self._config
 
     def save(self) -> None:
+        """Write atomically (temp file + rename) so a crash mid-save can
+        never truncate the live config."""
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
-        self.config_file.write_text(
-            json.dumps(self._config.to_dict(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+        payload = json.dumps(self._config.to_dict(), indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.config_file.parent), prefix=".config-", suffix=".tmp"
         )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self.config_file)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         try:
             os.chmod(self.config_file, 0o600)
         except OSError:

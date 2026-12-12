@@ -25,10 +25,19 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPolygonF
-from PySide6.QtWidgets import QFrame, QLabel, QListWidget, QListWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+)
 
 ACCENT = "#7c6af7"
 ROW_BACKGROUND = "#31324a"
+MAX_ROWS = 500
 
 
 def _play_icon() -> QIcon:
@@ -68,10 +77,18 @@ class QueuePanel(QFrame):
         self.setStyleSheet("background: #211d33; border-left: 1px solid #3d365e;")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 16, 10, 16)
+        header_row = QHBoxLayout()
         header = QLabel("Queue")
         header.setObjectName("queueHeader")
         header.setStyleSheet("color: #c4b5fd; font-size: 16px; font-weight: bold;")
-        layout.addWidget(header)
+        header_row.addWidget(header)
+        header_row.addStretch(1)
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setObjectName("queueClearButton")
+        self.clear_btn.setToolTip("Clear the queue and return to page-scrape mode")
+        self.clear_btn.clicked.connect(self._on_clear_clicked)
+        header_row.addWidget(self.clear_btn)
+        layout.addLayout(header_row)
         self.note = QLabel("No songs yet — press play")
         self.note.setObjectName("queueNote")
         self.note.setStyleSheet("color: #b8aee6; font-size: 11px;")
@@ -100,30 +117,53 @@ class QueuePanel(QFrame):
         *different* song appends a new row (an encore later in the session
         is a distinct row, not a duplicate).
         """
-        key = (title or "").strip()
         label = track_label(title, artist)
-        if not label or not key:
+        if not label:
             return
-        if key == self._current_key and self._current_row_index() is not None:
-            # same song, next poll tick: re-affirm the highlight only
+        title_key = (title or "").strip()
+        # Same song re-observed: artist metadata can arrive a poll later
+        # (or be absent entirely), so identity matches on title against
+        # the *current* row and upgrades its label when artist appears —
+        # instead of appending a duplicate "Song" after "Song — Artist".
+        if title_key == _row_key(self._current_key) and self._current_row_index() is not None:
+            idx = self._current_row_index()
+            row = self.list.item(idx)
+            if artist and row.text() != label:
+                row.setText(label)
+                row.setToolTip(label)
+                self._current_key = label
             self._highlight_current()
             return
+        key = label
         if self._manual:
             existing = self._row_index_for(key)
             if existing is not None:
                 # the song is already queued (its playlist was queued):
                 # move the now-playing highlight to that row instead of
                 # appending a duplicate
-                self._current_key = key
+                self._current_key = self.list.item(existing).text()
                 self._highlight_current()
                 return
         self._current_key = key
         item = QListWidgetItem(label)
         item.setToolTip(label)
         self.list.addItem(item)
+        self._trim_rows()
         self._highlight_current()
         self.list.scrollToBottom()
         self._sync_note()
+
+    def _trim_rows(self) -> None:
+        """Bound session growth: drop oldest non-current rows past MAX_ROWS."""
+        while self.list.count() > MAX_ROWS:
+            current = self._current_row_index()
+            drop = 0 if current != 0 else 1
+            item = self.list.takeItem(drop)
+            del item
+
+    def _on_clear_clicked(self) -> None:
+        self.clear_history()
+        self.set_manual_queue(False)
 
     def add_song(self, title: str, artist: str = "") -> None:
         self.on_track(title, artist)
@@ -172,18 +212,22 @@ class QueuePanel(QFrame):
             self.list.addItem(item)
             added += 1
         if added:
+            self._trim_rows()
             self._highlight_current()
             self.list.scrollToBottom()
             self._sync_note()
         return added
 
     def _row_index_for(self, key: str) -> int | None:
-        """List index of the row whose song title matches *key*, or None."""
+        """List index of the row matching *key* (exact label, else title)."""
         if not key:
             return None
         for index in range(self.list.count()):
-            row = self.list.item(index)
-            if _row_key(row.text()) == key:
+            if self.list.item(index).text() == key:
+                return index
+        title_key = _row_key(key)
+        for index in range(self.list.count()):
+            if _row_key(self.list.item(index).text()) == title_key:
                 return index
         return None
 

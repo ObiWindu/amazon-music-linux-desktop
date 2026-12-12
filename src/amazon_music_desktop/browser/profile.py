@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWebEngineCore import QWebEngineProfile
 
 from ..services.configuration import PROFILE_DIR
@@ -29,6 +30,13 @@ class ProfileManager:
                 log.warning("could not chmod %s: %s", d, exc)
 
     def create_profile(self, off_the_record: bool = False) -> QWebEngineProfile:
+        if QGuiApplication.instance() is None:
+            # QWebEngineProfile without a QGuiApplication aborts the whole
+            # process (Qt fatal), which is undebuggable for callers/tests.
+            raise RuntimeError(
+                "QGuiApplication must be created before QWebEngineProfile "
+                "(create QApplication first, then ProfileManager.create_profile())"
+            )
         self.ensure_dirs()
         if off_the_record:
             profile = QWebEngineProfile()

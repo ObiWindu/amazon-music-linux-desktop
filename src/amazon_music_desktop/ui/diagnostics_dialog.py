@@ -37,13 +37,39 @@ from ..services.logging_service import get_logger
 
 log = get_logger("diagnostics")
 
-_TROUBLESHOOTING_DOC = Path(__file__).resolve().parents[2] / "docs" / "TROUBLESHOOTING.md"
+def find_troubleshooting_doc() -> Path | None:
+    """Locate TROUBLESHOOTING.md in packaged resources or a source checkout."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent / "resources" / "docs" / "TROUBLESHOOTING.md",
+        here.parents[3] / "docs" / "TROUBLESHOOTING.md",
+        here.parents[2] / "docs" / "TROUBLESHOOTING.md",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+_TROUBLESHOOTING_DOC = find_troubleshooting_doc()
+
+
+def _same_path(a: object, b: object) -> bool:
+    try:
+        return Path(str(a)).resolve() == Path(str(b)).resolve()
+    except OSError:
+        return str(a) == str(b)
 
 
 class DiagnosticsDialog(QDialog):
-    def __init__(self, parent=None, playback_diagnostics=None):
+    def __init__(self, parent=None, playback_diagnostics=None, developer_diagnostics=None):
         super().__init__(parent)
         self._playback_diagnostics = playback_diagnostics
+        if developer_diagnostics is None:
+            cfg = getattr(getattr(parent, "config_service", None), "config", None)
+            developer_diagnostics = bool(getattr(cfg, "developer_diagnostics", True))
+        self._developer_diagnostics = bool(developer_diagnostics)
+        self._ran = False
         self.setWindowTitle("Diagnostics")
         self.resize(720, 520)
         layout = QVBoxLayout(self)
@@ -163,7 +189,7 @@ class DiagnosticsDialog(QDialog):
         if diagnostics is not None and ok is not None:
             diagnostics.note_cdm_session(ok, error=None if ok else message)
         current = self.text.toPlainText()
-        version = cdm_version(find_usable_cdm())
+        version = cdm_version(getattr(self, "_selected_cdm", None) or find_usable_cdm())
         self.text.setPlainText(
             current
             + "\n\n=== Widevine Stage C (live) ===\n"
@@ -186,18 +212,21 @@ class DiagnosticsDialog(QDialog):
         lines = []
         lines.append("=== System ===")
         for k, v in collect_health().items():
+            if not self._developer_diagnostics and k in ("config_dir", "profile_dir"):
+                v = Path(str(v)).name
             lines.append(f"{k}: {v}")
         lines.append("")
         lines.append("=== Browser ===")
         for k, v in browser_info().items():
             lines.append(f"{k}: {v}")
         lines.append("")
-        lines.append("=== Widevine Stage A ===")
-        lines.append(format_stage(run_stage_a()))
-        lines.append("")
         selected_cdm = find_usable_cdm()
+        self._selected_cdm = selected_cdm
+        lines.append("=== Widevine Stage A ===")
+        lines.append(format_stage(run_stage_a(selected_cdm)))
+        lines.append("")
         lines.append(f"CDM system path: {CDM_PATH}")
-        lines.append(f"CDM selected by Aurora (proposal only): {selected_cdm or 'none'}")
+        lines.append(f"CDM selected by the app (proposal only): {selected_cdm or 'none'}")
         lines.append(f"CDM version: {cdm_version(selected_cdm)}")
         lines.append(f"CDM install status: {cdm_install_status(selected_cdm)}")
         manifest_result = validate_cdm_manifest(selected_cdm or CDM_PATH)
@@ -220,7 +249,7 @@ class DiagnosticsDialog(QDialog):
         lines.append("use 'Test CDM session' to check whether the CDM itself loads.")
         lines.append("")
         lines.append("=== CDM inventory ===")
-        comparison = cdm_version_comparison()
+        comparison = cdm_version_comparison(selected_cdm)
         for cand in comparison["candidates"]:
             marker = " (selected)" if cand["selected"] else ""
             if not cand["selected"] and not cand.get("eligible", True):
@@ -259,7 +288,7 @@ class DiagnosticsDialog(QDialog):
             for path in observed:
                 marker = (
                     " (matches selected CDM)"
-                    if selected_cdm is not None and path == str(selected_cdm)
+                    if selected_cdm is not None and _same_path(path, selected_cdm)
                     else ""
                 )
                 lines.append(f"Observed mapped CDM (live process): {path}{marker}")
@@ -280,14 +309,14 @@ class DiagnosticsDialog(QDialog):
                 "(run 'Test CDM session' first, then re-run diagnostics)"
             )
         elif selected_cdm is not None and any(
-            path == str(selected_cdm) for path in observed
+            _same_path(path, selected_cdm) for path in observed
         ):
             lines.append(
                 f"verdict: MATCH — the engine mapped the selected CDM ({selected_cdm})"
             )
         else:
             lines.append(
-                f"verdict: MISMATCH — Aurora selected {selected_cdm or 'none'} "
+                f"verdict: MISMATCH — the app selected {selected_cdm or 'none'} "
                 f"but the engine mapped {', '.join(observed)}; "
                 "playback uses the mapped build"
             )
@@ -319,15 +348,22 @@ class DiagnosticsDialog(QDialog):
         lines.append("")
         lines.append(diagnostics.to_report())
         self.text.setPlainText("\n".join(lines))
+        self._ran = True
 
     def build_report(self) -> str:
+        if not self._ran:
+            self.run()
         return self.text.toPlainText()
 
     def copy_report(self) -> None:
         from PySide6.QtWidgets import QApplication
 
+        self.run()
         QApplication.clipboard().setText(self.text.toPlainText())
 
     def open_troubleshooting(self) -> None:
-        if _TROUBLESHOOTING_DOC.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(_TROUBLESHOOTING_DOC)))
+        doc = find_troubleshooting_doc()
+        if doc is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(doc)))
+        else:
+            self.text.append("Troubleshooting documentation not found.")

@@ -43,7 +43,15 @@ def validate_destination(dest_dir: Path, filename: str) -> Path | None:
         return None
 
 
-def default_download_dir() -> Path:
-    base = Path(os.environ.get("XDG_DOWNLOAD_DIR", str(Path.home() / "Downloads")))
+def default_download_dir(custom: str | Path | None = None) -> Path:
+    if custom:
+        base = Path(custom).expanduser()
+        if not base.is_absolute():
+            base = Path.home() / base
+    else:
+        env_dir = os.environ.get("XDG_DOWNLOAD_DIR", "")
+        base = Path(env_dir).expanduser() if env_dir else Path.home() / "Downloads"
+        if not base.is_absolute():
+            base = Path.home() / "Downloads"
     base.mkdir(parents=True, exist_ok=True)
     return base

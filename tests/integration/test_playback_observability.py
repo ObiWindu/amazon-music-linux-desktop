@@ -268,7 +268,7 @@ def test_diagnostics_verdict_unknown_without_mapped_cdm(window, monkeypatch):
     text = dialog.text.toPlainText()
     # the three values are labeled as what they are — selection is never
     # presented as proof of loading
-    assert "CDM selected by Aurora" in text
+    assert "CDM selected by the app" in text
     assert "Engine default CDM path" in text
     assert "Observed mapped CDM" in text
     assert "Selection vs loaded verdict" in text
@@ -278,12 +278,17 @@ def test_diagnostics_verdict_unknown_without_mapped_cdm(window, monkeypatch):
 
 
 def test_diagnostics_verdict_match_and_mismatch(window, monkeypatch):
+    # hermetic: do not depend on a host-matching CDM being installed
+    from pathlib import Path
+
     import amazon_music_desktop.ui.diagnostics_dialog as dlg
     from amazon_music_desktop.browser.drm_diagnostics import find_usable_cdm
     from amazon_music_desktop.ui.diagnostics_dialog import DiagnosticsDialog
 
-    selected = find_usable_cdm()
-    assert selected is not None
+    selected = Path("/fake/libwidevinecdm.so")
+    if find_usable_cdm() is not None:
+        selected = find_usable_cdm()
+    monkeypatch.setattr(dlg, "find_usable_cdm", lambda: selected)
     monkeypatch.setattr(dlg, "observed_loaded_cdm", lambda scope="tree": [str(selected)])
     text = DiagnosticsDialog(window, playback_diagnostics=window.playback_diagnostics).text.toPlainText()
     assert "verdict: MATCH" in text

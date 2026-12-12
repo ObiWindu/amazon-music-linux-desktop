@@ -33,7 +33,8 @@ def test_go_home(window, qtbot):
     assert "amazon" in window.current_url()
 
 
-def test_user_agent_matches_host_arch(tmp_path):
+def test_user_agent_matches_host_arch(tmp_path, qapp):
+    # qapp: QWebEngineProfile aborts the process without a QGuiApplication.
     import platform
 
     from amazon_music_desktop.browser.profile import ProfileManager
@@ -128,9 +129,99 @@ def test_next_playing_song_is_added_to_queue_automatically(window):
 
 
 def test_fetcher_delivers_cached_songs(window, monkeypatch):
-    window._playlist_song_cache["https://x/pl/1"] = [{"title": "Cached", "artist": ""}]
+    window._playlist_song_cache["https://music.amazon.fr/pl/1"] = [{"title": "Cached", "artist": ""}]
     seen = []
-    window._fetch_playlist_songs("https://x/pl/1", seen.append)
+    window._fetch_playlist_songs("https://music.amazon.fr/pl/1", seen.append)
     assert seen == [[{"title": "Cached", "artist": ""}]]
     # no fetcher load was started for a cached href
     assert window._fetch_pending is None
+
+
+def test_fetcher_does_not_cache_failures(window):
+    seen = []
+    url = "https://music.amazon.fr/my/playlists/FAIL1"
+    window._fetch_playlist_songs(url, seen.append)
+    assert window._fetch_pending is not None
+    window._deliver_fetch([])
+    assert seen == [[]]
+    assert url not in window._playlist_song_cache
+    assert window._fetch_pending is None
+
+
+def test_fetcher_view_has_real_viewport(window, qtbot):
+    # A view-less/hidden QWebEnginePage reports a 0x0 viewport, and the
+    # SPA's virtualized track list renders no rows at zero height — the
+    # songs probe then always comes back empty. The fetcher view must be
+    # shown (clipped offscreen) with a real size while fetching.
+    window.show()
+    window._fetcher_host.show()
+    window._fetcher_view.show()
+    window._fetcher_host.lower()
+    qtbot.wait(50)
+    from PySide6.QtCore import QUrl
+
+    window._fetcher_page.load(QUrl("https://music.amazon.fr/"))
+    results = {}
+
+    def probe_viewport():
+        window._fetcher_page.runJavaScript(
+            "JSON.stringify([window.innerWidth, window.innerHeight])",
+            lambda r: results.update(v=r),
+        )
+        qtbot.wait(250)
+        try:
+            width, height = eval(results.get("v") or "[0,0]")
+        except Exception:
+            return False
+        return width >= 1280 and height >= 900
+
+    qtbot.waitUntil(probe_viewport, timeout=30000)
+
+
+def test_fetcher_load_failure_does_not_deliver_immediately(window):
+    seen = []
+    window._fetch_token += 1
+    window._fetch_pending = (window._fetch_token, seen.append)
+    window._fetch_callbacks = [seen.append]
+    window._on_fetcher_load_finished(False)
+    assert seen == []  # redirect/interrupted loads probe instead of failing
+    window._fetch_pending = None
+    window._fetch_callbacks = []
+
+
+def test_fetcher_probe_scheduling_is_deduped(window):
+    window._fetch_probe_scheduled = False
+    window._schedule_fetcher_probe(60000)
+    assert window._fetch_probe_scheduled is True
+    window._schedule_fetcher_probe(60000)  # second schedule is a no-op
+    qtbot_done = window._fetch_probe_scheduled
+    window._fetch_probe_scheduled = False
+    assert qtbot_done is True
+
+
+def test_fetcher_accumulates_screenfuls_until_no_new_rows(window):
+    # Virtualized lists render only a screenful at a time: each probe
+    # after scrolling contributes a few new rows, and the fetch must
+    # deliver the union only after scrolling stops producing new rows.
+    seen = []
+    window._fetch_token += 1
+    window._fetch_pending = (window._fetch_token, seen.append)
+    window._fetch_callbacks = [seen.append]
+    window._fetch_collected = {}
+    window._fetch_stale_probes = 0
+    window._fetch_attempts = 1
+    window._on_fetcher_songs({"items": [
+        {"title": "A", "artist": "X"}, {"title": "B", "artist": "Y"}]})
+    assert seen == [] and len(window._fetch_collected) == 2
+    window._fetch_attempts = 2
+    window._on_fetcher_songs({"items": [
+        {"title": "B", "artist": "Y"}, {"title": "C", "artist": "Z"}]})
+    assert seen == [] and len(window._fetch_collected) == 3
+    window._on_fetcher_songs({"items": [{"title": "C", "artist": "Z"}]})
+    assert seen == []  # one stale probe: may just be slow rendering
+    window._on_fetcher_songs({"items": [{"title": "C", "artist": "Z"}]})
+    assert seen == [[
+        {"title": "A", "artist": "X"},
+        {"title": "B", "artist": "Y"},
+        {"title": "C", "artist": "Z"},
+    ]]

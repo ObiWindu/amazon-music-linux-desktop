@@ -52,6 +52,11 @@ class SettingsPage(QWidget):
         self.min_tray_check = QCheckBox("Minimize to tray"); self.min_tray_check.setChecked(config.minimize_to_tray)
         self.media_keys_check = QCheckBox("Enable media keys"); self.media_keys_check.setChecked(config.media_keys_enabled)
         self.dev_diag_check = QCheckBox("Developer diagnostics"); self.dev_diag_check.setChecked(config.developer_diagnostics)
+        self.verbosity_combo = QComboBox(); self.verbosity_combo.addItems(["info", "debug"]); self.verbosity_combo.setCurrentText(config.diagnostics_verbosity)
+        form.addRow("Log verbosity", self.verbosity_combo)
+        self.download_dir_edit = QLineEdit(config.download_dir or "")
+        self.download_dir_edit.setPlaceholderText("Default (XDG Downloads)")
+        form.addRow("Download folder", self.download_dir_edit)
         form.addRow("", self.tray_check)
         form.addRow("", self.min_tray_check)
         form.addRow("", self.media_keys_check)
@@ -99,6 +104,9 @@ class SettingsPage(QWidget):
         config.minimize_to_tray = self.min_tray_check.isChecked()
         config.media_keys_enabled = self.media_keys_check.isChecked()
         config.developer_diagnostics = self.dev_diag_check.isChecked()
+        config.diagnostics_verbosity = self.verbosity_combo.currentText()
+        download_dir = self.download_dir_edit.text().strip()
+        config.download_dir = download_dir or None
         config.validate()
 
     def set_playback_actions(self, run, copy_report, open_docs) -> None:

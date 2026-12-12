@@ -27,6 +27,7 @@ do not matter:
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 # Locales observed live on music.amazon.fr (2026-10-29): play buttons are
@@ -64,6 +65,17 @@ _ACTION_SELECTORS: dict[str, tuple[str, ...]] = {
         'button[aria-label*="Play" i]',
         'button[aria-label*="Pause" i]',
     ),
+    "pause": (
+        'button[data-testid*="pause" i]',
+        'button[aria-label*="Pause" i]',
+    ),
+    "toggle": (
+        'button[data-testid*="play" i]',
+        'button[aria-label*="Écouter" i]',
+        'button[aria-label*="Lecture" i]',
+        'button[aria-label*="Play" i]',
+        'button[aria-label*="Pause" i]',
+    ),
 }
 
 # Buttons whose label/testid matches this are carousel/shelf pagers or
@@ -76,7 +88,15 @@ _VALID_ACTIONS = tuple(_ACTION_SELECTORS)
 # Cluster layout inside Amazon's docked player bar, addressed as offsets
 # from the play button (identified by label keywords, else the button
 # nearest the horizontal viewport center).
-_OFFSETS: dict[str, int] = {"previous": -1, "play": 0, "next": 1, "shuffle": -2, "repeat": 2}
+_OFFSETS: dict[str, int] = {
+    "previous": -1,
+    "play": 0,
+    "pause": 0,
+    "toggle": 0,
+    "next": 1,
+    "shuffle": -2,
+    "repeat": 2,
+}
 
 _PLAY_LABEL_WORDS = ("play", "pause", "lecture", "lire", "Écouter")
 
@@ -181,12 +201,23 @@ _CLICK_EL = (
     "try{el.dispatchEvent(new MouseEvent('mouseup',opt));}catch(e){}"
 )
 
+# Media-element strategies. "toggle" flips whatever the element is doing
+# (native play button / media keys); "play" and "pause" are idempotent
+# (MPRIS Play/Pause semantics): they never flip an element already in the
+# requested state, and report the already-in-state outcome distinctly so a
+# repeat call is a harmless no-op rather than an accidental toggle.
 _MEDIA_FIRST = (
-    "if(action==='play'){"
+    "if(action==='play'||action==='pause'||action==='toggle'){"
     "var els=document.querySelectorAll('audio,video');"
     "for(var i=0;i<els.length;i++){var el=els[i];"
     "if(el.currentSrc||el.src){"
+    "if(action==='play'){"
     "if(el.paused){var p=el.play();if(p&&p.catch)p.catch(function(){});return 'play';}"
+    "return 'play:already-playing';}"
+    "if(action==='pause'){"
+    "if(!el.paused){el.pause();return 'pause';}"
+    "return 'pause:already-paused';}"
+    "if(el.paused){var p2=el.play();if(p2&&p2.catch)p2.catch(function(){});return 'play';}"
     "el.pause();return 'pause';}}}"
 )
 
@@ -284,7 +315,13 @@ def player_action_js(action: str, dock_px: int = 110) -> str:
 
 def seek_js(seconds: float) -> str:
     """Return JS that seeks the page media element to *seconds*."""
-    value = max(0.0, float(seconds))
+    try:
+        numeric = float(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(numeric):
+        return ""
+    value = max(0.0, numeric)
     return (
         "(function(){"
         "var a=document.querySelector('audio');"
@@ -300,7 +337,12 @@ def volume_js(volume: float | None = None, muted: bool | None = None) -> str:
     """Return JS that sets the page media volume and/or mute flag."""
     parts = ""
     if volume is not None:
-        parts += f"a.volume={max(0.0, min(1.0, float(volume)))};"
+        try:
+            numeric = float(volume)
+        except (TypeError, ValueError):
+            numeric = None
+        if numeric is not None and math.isfinite(numeric):
+            parts += f"a.volume={max(0.0, min(1.0, numeric))};"
     if muted is not None:
         parts += f"a.muted={'true' if muted else 'false'};"
     if not parts:
@@ -336,9 +378,12 @@ def parse_probe_result(result: Any) -> dict[str, Any] | None:
         if value is None:
             return default
         try:
-            return max(float(value), 0.0)
+            numeric = float(value)
         except (TypeError, ValueError):
             return default
+        if not math.isfinite(numeric):
+            return default
+        return max(numeric, 0.0)
 
     def _opt_bool(value: Any) -> bool | None:
         # Tri-state: True/False from the page, None when the page exposes

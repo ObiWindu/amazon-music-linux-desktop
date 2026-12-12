@@ -215,3 +215,17 @@ def test_parse_queue_result_valid_and_invalid():
     assert parse_queue_result({"no": "items"}) is None
     # The JS must return a JSON *string* (QtWebEngine drops objects).
     assert QUEUE_PROBE_JS.endswith("})()")
+
+
+def test_pause_and_toggle_actions_exist():
+    # MPRIS Pause must not be a silent no-op.
+    assert player_action_js("pause")
+    assert player_action_js("toggle")
+    assert "pause:already-paused" in player_action_js("pause")
+    assert "play:already-playing" in player_action_js("play")
+
+
+def test_seek_and_volume_reject_non_finite():
+    assert seek_js(float("inf")) == ""
+    assert seek_js(float("nan")) == ""
+    assert volume_js(float("nan")) == ""

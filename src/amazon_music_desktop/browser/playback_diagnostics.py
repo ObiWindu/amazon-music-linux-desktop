@@ -96,6 +96,17 @@ def looks_like_license_failure(message: str) -> bool:
     return any(marker in low for marker in LICENSE_FAILURE_MARKERS)
 
 
+def _redact_value(value: Any) -> Any:
+    """Recursively redact strings inside dicts/lists/tuples."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_redact_value(v) for v in value)
+    return value
+
+
 @dataclass
 class PipelineStage:
     name: str
@@ -128,10 +139,7 @@ class DiagnosticEvent:
             "kind": self.kind,
             "message": redact_text(self.message),
             "timestamp": self.timestamp,
-            "details": {
-                k: (redact_text(v) if isinstance(v, str) else v)
-                for k, v in self.details.items()
-            },
+            "details": {k: _redact_value(v) for k, v in self.details.items()},
         }
 
 
@@ -225,15 +233,19 @@ class PlaybackDiagnostics:
         event = DiagnosticEvent(
             kind=kind,
             message=redact_text(str(message)),
-            details={
-                k: (redact_text(str(v)) if isinstance(v, str) else v)
-                for k, v in (details or {}).items()
-            },
+            details={k: _redact_value(v) for k, v in (details or {}).items()},
         )
         self.events.append(event)
         if len(self.events) > 500:
             self.events = self.events[-500:]
-        self._last_error = redact_text(event.message)
+        if kind in (
+            "console_error",
+            "load_error",
+            "media_error",
+            "cdm_error",
+            "renderer_terminated",
+        ):
+            self._last_error = redact_text(event.message)
         return event
 
     # --- browser-side evidence -------------------------------------------
@@ -354,6 +366,8 @@ class PlaybackDiagnostics:
         loadFinished.
         """
         self.pipeline.reset()
+        self._failure_code = None
+        self._last_error = None
         return self._record(
             "navigation",
             "main frame navigation started; per-page evidence reset",

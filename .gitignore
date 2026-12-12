@@ -3,3 +3,8 @@ __pycache__/
 .pytest_cache/
 # Local-only RPM containing the proprietary Widevine CDM.
 evidence/release/*.aarch64.rpm
+# Local Arch build artifacts.
+packaging/arch/*.tar.gz
+packaging/arch/*.pkg.tar.*
+packaging/arch/src/
+packaging/arch/pkg/

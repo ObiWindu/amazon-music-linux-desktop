@@ -28,8 +28,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .navigation import NavigationDecision, classify_url
+
 _MAX_PLAYLISTS = 60
-_MAX_SONGS = 200
+_MAX_SONGS = 500
 
 # Scrape playlist entries (name + href) from a playlists index page. The
 # index link itself ("/my/playlists") is skipped so only real playlists are
@@ -119,6 +121,21 @@ PLAYLIST_SONGS_PROBE_JS = (
     "})()"
 )
 
+# Scroll the playlist page (window + any scrollable descendants) down by
+# one viewport at a time. Amazon's track list is virtualized: only the
+# rows near the viewport exist in the DOM, so a single probe sees only
+# the first screenful. The fetcher scrolls, probes, and repeats,
+# accumulating rows until scrolling stops producing new ones.
+PLAYLIST_SCROLL_JS = (
+    "(function(){"
+    "var dy=Math.max(window.innerHeight||800,400);"
+    "try{window.scrollBy(0,dy);}catch(e){}"
+    "var els=document.querySelectorAll('*');"
+    "for(var i=0;i<els.length;i++){var el=els[i];"
+    "try{if(el.scrollHeight>el.clientHeight+40&&el.clientHeight>50){el.scrollTop+=el.clientHeight;}}catch(e){}}"
+    "return window.scrollY||0;})()"
+)
+
 # Shared click helper (same event fan-out as player_bridge so React-style
 # handlers react, not only .click()).
 _CLICK_EL = (
@@ -187,6 +204,10 @@ def parse_playlists_result(result: Any) -> list[dict[str, str]] | None:
         if not isinstance(name, str) or not name.strip():
             continue
         if not isinstance(href, str) or not href.strip():
+            continue
+        # Scraped hrefs flow into page loads / external opens downstream:
+        # only trusted https URLs are usable playlist targets.
+        if classify_url(href.strip()) != NavigationDecision.ALLOW:
             continue
         out.append({"name": name.strip(), "href": href.strip()})
     return out

@@ -3,16 +3,28 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Desktop client for Amazon Music"
 arch=('any')
-url="https://example.com"
 license=('MIT')
-depends=('python' 'python-pyside6' 'qt6-webengine')
+depends=('python' 'pyside6' 'qt6-webengine')
+# No upstream tarball is published yet: build one from this checkout first
+# (see README in this directory), e.g.
+#   tar --exclude=.git -czf amazon-music-desktop-$pkgver.tar.gz \
+#       --transform "s|^|amazon-music-desktop-$pkgver/|" /path/to/checkout
+# run from the repository root with the tarball placed in this directory.
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 package() {
   cd "$srcdir/$pkgname-$pkgver"
-  install -d "$pkgdir/usr/lib/python3.11/site-packages"
-  cp -r src/amazon_music_desktop "$pkgdir/usr/lib/python3.11/site-packages/"
+  # Install into the running Python's platlib (never hardcode a version:
+  # Arch ships a new minor Python every release).
+  sitepkg=$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib").removeprefix("/"))')
+  install -d "$pkgdir/$sitepkg"
+  cp -r src/amazon_music_desktop "$pkgdir/$sitepkg/"
+  # Normalize permissions: cp -r preserves restrictive source modes masked
+  # by umask (e.g. 750/640 from a shared checkout), which would leave the
+  # installed package unreadable by non-root users.
+  find "$pkgdir/$sitepkg" -type d -exec chmod 755 {} +
+  find "$pkgdir/$sitepkg" -type f -exec chmod 644 {} +
   install -Dm755 packaging/debian/amazon-music-desktop-launcher "$pkgdir/usr/bin/amazon-music-desktop"
   install -Dm644 packaging/desktop/amazon-music-desktop.desktop "$pkgdir/usr/share/applications/amazon-music-desktop.desktop"
   install -Dm644 packaging/icons/app.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/amazon-music-desktop.png"

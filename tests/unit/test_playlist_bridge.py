@@ -21,9 +21,13 @@ def test_parse_playlists_result_from_json_string():
 
 
 def test_parse_playlists_result_from_dict():
-    assert parse_playlists_result({"items": [{"name": "A", "href": "h"}]}) == [
-        {"name": "A", "href": "h"}
+    url = "https://music.amazon.fr/my/playlists/A"
+    assert parse_playlists_result({"items": [{"name": "A", "href": url}]}) == [
+        {"name": "A", "href": url}
     ]
+    # untrusted / non-https hrefs are rejected (they flow into page loads)
+    assert parse_playlists_result({"items": [{"name": "A", "href": "h"}]}) == []
+    assert parse_playlists_result({"items": [{"name": "A", "href": "https://evil.example/x"}]}) == []
 
 
 def test_parse_playlists_result_rejects_garbage():
@@ -41,9 +45,9 @@ def test_parse_playlists_result_skips_bad_entries():
         {"name": "No href"},
         {"href": "h"},
         "junk",
-        {"name": "Ok", "href": "  https://x/y  "},
+        {"name": "Ok", "href": "  https://music.amazon.fr/y  "},
     ]}
-    assert parse_playlists_result(payload) == [{"name": "Ok", "href": "https://x/y"}]
+    assert parse_playlists_result(payload) == [{"name": "Ok", "href": "https://music.amazon.fr/y"}]
 
 
 def test_parse_playlist_songs_result_from_json_string():
@@ -86,3 +90,9 @@ def test_play_first_song_js_substitutes_dock():
     # must click a row, and never a control inside the docked player strip
     assert "window.innerHeight-dock" in js
     assert "__CLICK__" not in js
+
+
+def test_playlist_scroll_js_exists():
+    from amazon_music_desktop.browser.playlist_bridge import PLAYLIST_SCROLL_JS
+    assert "scrollBy" in PLAYLIST_SCROLL_JS
+    assert "scrollTop" in PLAYLIST_SCROLL_JS

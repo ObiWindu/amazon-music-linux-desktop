@@ -40,6 +40,7 @@ from .browser.player_bridge import (
     volume_js,
 )
 from .browser.playlist_bridge import (
+    PLAYLIST_SCROLL_JS,
     PLAYLIST_SONGS_PROBE_JS,
     PLAYLISTS_PROBE_JS,
     parse_playlist_songs_result,
@@ -166,7 +167,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Amazon Music Desktop")
         self.setMinimumSize(QSize(1000, 640))
         self._last_dur = 0.0
-        self._track_key = ""
+        self._track_key: tuple[str, str] = ("", "")
         self._poll_count = 0
         self._track_title = ""
         self._track_artist = ""
@@ -178,23 +179,25 @@ class MainWindow(QMainWindow):
         self._fetch_token = 0
         self._fetch_href = ""
         self._fetch_pending: tuple[int, Callable[[list[dict[str, str]]], None]] | None = None
+        self._fetch_callbacks: list[Callable[[list[dict[str, str]]], None]] = []
+        self._fetch_queue: list[tuple[str, Callable[[list[dict[str, str]]], None]]] = []
         self._fetch_attempts = 0
+        self._fetch_probe_scheduled = False
+        self._fetch_collected: dict[tuple[str, str], dict[str, str]] = {}
+        self._fetch_stale_probes = 0
         self._playlist_song_cache: dict[str, list[dict[str, str]]] = {}
         self._pending_play_href = ""
         self._play_first_armed = False
         self._play_first_done = False
+        self._renderer_crashes: list[float] = []
 
         # playback observability (remediation spec 3): the monitor normalizes
         # browser media events, the diagnostics collector classifies failures.
         self.playback_diagnostics = PlaybackDiagnostics()
         self.monitor = PlaybackMonitor(on_state_changed=self._on_playback_state_changed)
 
-        # central: sidebar + stacked content
-        central = QWidget(self)
-        self.setCentralWidget(central)
-        root = QHBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        # Final layout is assembled below in one pass (sidebar + stack +
+        # queue panel on top, player bar beneath) — no throwaway centrals.
 
         # sidebar
         sidebar = QFrame()
@@ -246,13 +249,8 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(self.btn_diagnostics)
         sb_layout.addWidget(self.btn_queue)
 
-        root.addWidget(sidebar)
-
         # stacked content
         self.stack = QStackedWidget()
-        root.addWidget(self.stack, 1)
-
-        # queue panel created later
 
         # browser page: the view is docked with its bottom strip (where the
         # page's own player bar renders) outside the visible window area.
@@ -262,11 +260,8 @@ class MainWindow(QMainWindow):
         self.browser_page = _BrowserHost(self.view)
         self.stack.addWidget(self.browser_page)
 
-        # Offscreen page (no view) used to fetch playlist contents: it shares
-        # the profile (so it is authenticated) but loading it never touches
-        # the visible view, so queuing a playlist cannot stop playback.
-        self._fetcher_page = WebPage(self.profile, self.policy, None, self)
-        self._fetcher_page.loadFinished.connect(self._on_fetcher_load_finished)
+        # The offscreen playlist fetcher is created later, once the central
+        # widget exists (see the layout assembly below).
 
         # settings page
         self.settings_page = SettingsPage(self.config_service.config)
@@ -276,7 +271,7 @@ class MainWindow(QMainWindow):
         # page's own player bar stays docked out of view; the native bar
         # mirrors it and drives it through browser.player_bridge.
         self.player_bar = PlayerBar(self)
-        self.player_bar.play_btn.clicked.connect(lambda: self._player_js("play"))
+        self.player_bar.play_btn.clicked.connect(lambda: self._player_js("toggle"))
         self.player_bar.prev_btn.clicked.connect(lambda: self._player_js("previous"))
         self.player_bar.next_btn.clicked.connect(lambda: self._player_js("next"))
         self.player_bar.shuffle_btn.clicked.connect(lambda: self._player_js("shuffle"))
@@ -285,17 +280,14 @@ class MainWindow(QMainWindow):
         self.player_bar.muted_changed.connect(self._set_player_muted)
         self.player_bar.seek_requested.connect(self._apply_player_seek)
 
-        # place bottom bar below central content
-        # restructure: use a vertical layout containing stack+bottom
-        # Rebuild central properly
-        central.deleteLater()
-        central2 = QWidget(self)
-        self.setCentralWidget(central2)
-        outer_layout = QVBoxLayout(central2)
+        # Assemble the final central layout once: top row (sidebar +
+        # stack + right queue panel) above the bottom player bar.
+        self.queue_panel = QueuePanel()
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        outer_layout = QVBoxLayout(central)
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
-        # top row: sidebar + stack + right queue panel
-        self.queue_panel = QueuePanel()
         top_row = QWidget()
         tr = QHBoxLayout(top_row)
         tr.setContentsMargins(0, 0, 0, 0)
@@ -306,6 +298,30 @@ class MainWindow(QMainWindow):
 
         outer_layout.addWidget(top_row, 1)
         outer_layout.addWidget(self.player_bar)
+
+        # Offscreen playlist fetcher: a second WebEngine view that loads
+        # playlist pages through the shared (authenticated) profile without
+        # navigating the visible view, so queuing a playlist can never stop
+        # playback. It must NOT be a view-less QWebEnginePage or a hidden
+        # view: those report a 0x0 viewport, and the SPA's virtualized
+        # track list renders no rows at zero height — the songs probe then
+        # finds nothing and the fetch always fails ("No songs found").
+        # Instead the fetcher host is a child of the central widget, sized
+        # 1280x900 and lowered behind the visible layout (covered, but
+        # shown): Chromium gives it a real viewport while the user never
+        # sees it. Hidden again between fetches.
+        self._fetcher_host = QWidget(central)
+        self._fetcher_host.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._fetcher_host.resize(1280, 900)
+        self._fetcher_view = QWebEngineView(self._fetcher_host)
+        self._fetcher_view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._fetcher_view.resize(1280, 900)
+        self._fetcher_view.move(0, 0)
+        self._fetcher_page = WebPage(self.profile, self.policy, None, self._fetcher_view)
+        self._fetcher_view.setPage(self._fetcher_page)
+        self._fetcher_page.loadFinished.connect(self._on_fetcher_load_finished)
+        self._fetcher_host.lower()
+        self._fetcher_host.hide()
 
         # web settings
         ws = self.page.settings()
@@ -344,16 +360,11 @@ class MainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self.show_settings)
         self.btn_diagnostics.clicked.connect(self.show_diagnostics)
         self.btn_queue.clicked.connect(self.toggle_queue)
-        self.settings_page.apply_btn.clicked.connect(self.apply_settings)
-        self.settings_page.reset_btn.clicked.connect(self.reset_settings)
-        self.settings_page.set_playback_actions(
-            run=self.show_diagnostics,
-            copy_report=self._copy_playback_report,
-            open_docs=self._open_troubleshooting,
-        )
+        self._wire_settings_page(self.settings_page)
 
         self._setup_tray()
         self._setup_shortcuts()
+        self._apply_theme(self.config_service.config.theme)
 
         cfg = self.config_service.config
         url = cfg.last_url or cfg.homepage_url
@@ -418,12 +429,20 @@ class MainWindow(QMainWindow):
 
     def show_diagnostics(self):
         from .ui.diagnostics_dialog import DiagnosticsDialog
-        DiagnosticsDialog(self, playback_diagnostics=self.playback_diagnostics).exec()
+        DiagnosticsDialog(
+            self,
+            playback_diagnostics=self.playback_diagnostics,
+            developer_diagnostics=self.config_service.config.developer_diagnostics,
+        ).exec()
 
     def _playback_diagnostics_report(self) -> str:
         """Assemble the full, redacted diagnostic report (spec 5)."""
         from .ui.diagnostics_dialog import DiagnosticsDialog
-        return DiagnosticsDialog(self, playback_diagnostics=self.playback_diagnostics).build_report()
+        return DiagnosticsDialog(
+            self,
+            playback_diagnostics=self.playback_diagnostics,
+            developer_diagnostics=self.config_service.config.developer_diagnostics,
+        ).build_report()
 
     def _copy_playback_report(self) -> None:
         try:
@@ -433,11 +452,13 @@ class MainWindow(QMainWindow):
             log.warning("copy diagnostic report failed: %s", exc)
 
     def _open_troubleshooting(self) -> None:
-        doc = Path(__file__).resolve().parents[2] / "docs" / "TROUBLESHOOTING.md"
-        if doc.exists():
+        from .ui.diagnostics_dialog import find_troubleshooting_doc
+
+        doc = find_troubleshooting_doc()
+        if doc is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(doc)))
         else:
-            self.status_label.setText(f"Documentation not found: {doc.name}")
+            self.status_label.setText("Documentation not found: TROUBLESHOOTING.md")
 
     def toggle_queue(self):
         self.queue_panel.setVisible(not self.queue_panel.isVisible())
@@ -538,66 +559,171 @@ class MainWindow(QMainWindow):
         self._soft_navigate(href)
 
     def _fetch_playlist_songs(self, href: str, callback) -> None:
-        """Fetch a playlist's songs through the offscreen page (cached by href)."""
+        """Fetch a playlist's songs through the offscreen page (cached by href).
+
+        Only non-empty results are cached — a transient miss must be
+        retried next time, not served from cache for the whole session.
+        Concurrent requests for the same href share one fetch; requests
+        for a different href queue behind the in-flight fetch instead of
+        overwriting (and silently dropping) its callback.
+        """
+        if self.policy.decide(href) != NavigationDecision.ALLOW:
+            callback([])
+            return
         cached = self._playlist_song_cache.get(href)
-        if cached is not None:
+        if cached:
             callback(cached)
             return
+        if self._fetch_pending is not None:
+            if href == self._fetch_href:
+                self._fetch_callbacks.append(callback)
+            else:
+                self._fetch_queue.append((href, callback))
+            return
+        self._start_fetch(href, callback)
+
+    def _start_fetch(self, href: str, callback) -> None:
         self._fetch_token += 1
         self._fetch_href = href
         self._fetch_pending = (self._fetch_token, callback)
+        self._fetch_callbacks = [callback]
         self._fetch_attempts = 0
+        self._fetch_probe_scheduled = False
+        self._fetch_collected = {}
+        self._fetch_stale_probes = 0
         try:
+            self._fetcher_host.show()
+            self._fetcher_view.show()
+            self._fetcher_host.lower()
             self._fetcher_page.load(QUrl(href))
         except Exception as exc:
             log.warning("playlist fetch failed to start: %s", exc)
-            self._fetch_pending = None
-            callback([])
+            self._deliver_fetch([])
+
+    # Probe budgets: the SPA needs time to hydrate and fetch its data after
+    # loadFinished (auth check, API calls), so an *empty* result is only
+    # accepted after 8 attempts. Once rows appear, the track list is
+    # virtualized — only a screenful of rows is in the DOM — so the
+    # fetcher scrolls and re-probes, accumulating songs until two
+    # consecutive probes add nothing new (end of list), capped at
+    # _FETCH_MAX_PROBES cycles / _FETCH_MAX_SONGS songs.
+    _FETCH_MAX_ATTEMPTS = 8
+    _FETCH_MAX_PROBES = 40
+    _FETCH_MAX_SONGS = 500
 
     def _on_fetcher_load_finished(self, ok: bool) -> None:
         if self._fetch_pending is None:
             return
         if not ok:
-            self._deliver_fetch([])
-            return
+            # A redirect chain can surface loadFinished(False) for an
+            # interrupted interim load before the real page arrives; do
+            # not fail the fetch instantly — let the probe loop decide.
+            log.debug("fetcher loadFinished reported failure; probing anyway")
         # the SPA renders after load; probe again until track rows appear
         self._schedule_fetcher_probe(900)
 
     def _schedule_fetcher_probe(self, delay_ms: int) -> None:
+        if self._fetch_probe_scheduled:
+            return  # one probe chain per fetch (redirects fire repeatedly)
+        self._fetch_probe_scheduled = True
         QTimer.singleShot(delay_ms, self._run_fetcher_probe)
 
     def _run_fetcher_probe(self) -> None:
+        self._fetch_probe_scheduled = False
         pending = self._fetch_pending
         if pending is None or pending[0] != self._fetch_token:
             return
         self._fetch_attempts += 1
+        if self._fetch_attempts > self._FETCH_MAX_PROBES and self._fetch_collected:
+            self._deliver_fetch(list(self._fetch_collected.values()))
+            return
+        try:
+            # Scroll first so the virtualized list renders the next
+            # screenful of rows, then probe shortly after (the SPA needs
+            # a beat to render the newly exposed rows).
+            self._fetcher_page.runJavaScript(PLAYLIST_SCROLL_JS)
+        except Exception as exc:
+            log.warning("playlist scroll failed: %s", exc)
+            self._deliver_fetch(list(self._fetch_collected.values()))
+            return
+        QTimer.singleShot(450, self._run_fetcher_probe_js)
+        limit = self._FETCH_MAX_ATTEMPTS if not self._fetch_collected else self._FETCH_MAX_PROBES
+        if self._fetch_attempts < limit:
+            self._schedule_fetcher_probe(900)
+
+    def _run_fetcher_probe_js(self) -> None:
+        pending = self._fetch_pending
+        if pending is None or pending[0] != self._fetch_token:
+            return
         try:
             self._fetcher_page.runJavaScript(PLAYLIST_SONGS_PROBE_JS, self._on_fetcher_songs)
         except Exception as exc:
             log.warning("playlist songs probe failed: %s", exc)
-            self._deliver_fetch([])
-            return
-        if self._fetch_attempts < 4:
-            self._schedule_fetcher_probe(1600)
+            self._deliver_fetch(list(self._fetch_collected.values()))
 
     def _on_fetcher_songs(self, result) -> None:
         pending = self._fetch_pending
         if pending is None or pending[0] != self._fetch_token:
             return
-        songs = parse_playlist_songs_result(result)
-        if songs:
-            self._deliver_fetch(songs)
-        elif self._fetch_attempts >= 4:
+        songs = parse_playlist_songs_result(result) or []
+        new_songs = 0
+        for song in songs:
+            key = (song["title"], song["artist"])
+            if key not in self._fetch_collected:
+                self._fetch_collected[key] = song
+                new_songs += 1
+        if new_songs:
+            self._fetch_stale_probes = 0
+        elif self._fetch_collected:
+            self._fetch_stale_probes += 1
+        if self._fetch_collected:
+            if (
+                len(self._fetch_collected) >= self._FETCH_MAX_SONGS
+                or self._fetch_stale_probes >= 2
+                or self._fetch_attempts >= self._FETCH_MAX_PROBES
+            ):
+                collected = list(self._fetch_collected.values())
+                log.info(
+                    "playlist fetch collected %d songs after %d probes",
+                    len(collected), self._fetch_attempts,
+                )
+                self._deliver_fetch(collected)
+            return
+        if self._fetch_attempts >= self._FETCH_MAX_ATTEMPTS:
+            log.info("playlist fetch found no songs after %d probes", self._fetch_attempts)
             self._deliver_fetch([])
 
     def _deliver_fetch(self, songs: list[dict[str, str]]) -> None:
         pending = self._fetch_pending
         if pending is None:
             return
+        callbacks = list(self._fetch_callbacks) or [pending[1]]
+        href = self._fetch_href
         self._fetch_pending = None
-        if self._fetch_href:
-            self._playlist_song_cache[self._fetch_href] = songs
-        pending[1](songs)
+        self._fetch_callbacks = []
+        self._fetch_probe_scheduled = False
+        self._fetch_collected = {}
+        self._fetch_stale_probes = 0
+        self._fetcher_host.hide()
+        if href and songs:
+            self._playlist_song_cache[href] = songs
+        for cb in callbacks:
+            cb(songs)
+        if self._fetch_queue:
+            next_href, next_cb = self._fetch_queue.pop(0)
+            cached = self._playlist_song_cache.get(next_href)
+            if cached:
+                next_cb(cached)
+                # drain any further already-cached queued requests
+                while self._fetch_queue:
+                    h2, cb2 = self._fetch_queue[0]
+                    c2 = self._playlist_song_cache.get(h2)
+                    if not c2:
+                        break
+                    self._fetch_queue.pop(0)
+                    cb2(c2)
+            else:
+                self._start_fetch(next_href, next_cb)
 
     def _try_play_first_song(self) -> None:
         """Click the first song of a double-clicked playlist (retried by timers)."""
@@ -620,29 +746,123 @@ class MainWindow(QMainWindow):
             self._play_first_armed = False
             self.playback_diagnostics.record_player_action("playlist-play-first", str(result))
 
+    def _wire_settings_page(self, page) -> None:
+        page.apply_btn.clicked.connect(self.apply_settings)
+        page.reset_btn.clicked.connect(self.reset_settings)
+        page.set_playback_actions(
+            run=self.show_diagnostics,
+            copy_report=self._copy_playback_report,
+            open_docs=self._open_troubleshooting,
+        )
+
+    def _apply_theme(self, theme: str) -> None:
+        """Apply the configured theme (system follows the OS color scheme).
+
+        The bundled dark stylesheet is always loaded; the light variant
+        appends overrides and switches the application palette so standard
+        widgets (dialogs, combos, spins) follow. Fixed dark surfaces with
+        inline styles (sidebar, player bar) intentionally stay dark.
+        """
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            return
+        from PySide6.QtGui import QColor, QGuiApplication, QPalette
+
+        dark = True
+        if theme == "light":
+            dark = False
+        elif theme == "system":
+            try:
+                from PySide6.QtCore import Qt as _Qt
+
+                scheme = QGuiApplication.styleHints().colorScheme()
+                dark = scheme != _Qt.ColorScheme.Light
+            except Exception:
+                dark = True
+        palette = QPalette()
+        if dark:
+            palette.setColor(QPalette.ColorRole.Window, QColor("#1c1830"))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor("#e8e4ff"))
+            palette.setColor(QPalette.ColorRole.Base, QColor("#251f3d"))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#2e2847"))
+            palette.setColor(QPalette.ColorRole.Text, QColor("#e8e4ff"))
+            palette.setColor(QPalette.ColorRole.Button, QColor("#2e2847"))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#e8e4ff"))
+        else:
+            palette.setColor(QPalette.ColorRole.Window, QColor("#f4f2fa"))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor("#241d47"))
+            palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#ece8f8"))
+            palette.setColor(QPalette.ColorRole.Text, QColor("#241d47"))
+            palette.setColor(QPalette.ColorRole.Button, QColor("#e6e1f5"))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#241d47"))
+        app.setPalette(palette)
+        styles = Path(__file__).resolve().parent / "resources" / "styles"
+        qss = ""
+        base_qss = styles / "app.qss"
+        if base_qss.exists():
+            try:
+                qss = base_qss.read_text(encoding="utf-8")
+            except OSError:
+                qss = ""
+        if not dark:
+            light_qss = styles / "app-light.qss"
+            if light_qss.exists():
+                try:
+                    qss += "\n" + light_qss.read_text(encoding="utf-8")
+                except OSError:
+                    pass
+        app.setStyleSheet(qss)
+
     def apply_settings(self):
-        self.settings_page.apply_to(self.config_service.config)
+        cfg = self.config_service.config
+        self.settings_page.apply_to(cfg)
         self.config_service.save()
+        from .services.logging_service import setup_logging
+
+        setup_logging(cfg.diagnostics_verbosity)
+        self.resize(cfg.window_width, cfg.window_height)
+        self._apply_theme(cfg.theme)
+        self._setup_media_shortcuts()
+        self._refresh_tray()
         self.status_label.setText("Settings saved")
         self.stack.setCurrentWidget(self.browser_page)
 
+    def _refresh_tray(self) -> None:
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.hide()
+            tray.deleteLater()
+            self.tray = None
+        self._setup_tray()
+
     def reset_settings(self):
         self.config_service.reset()
-        self.settings_page.__init__(self.config_service.config) if False else None
-        # rebuild page
+        cfg = self.config_service.config
         idx = self.stack.indexOf(self.settings_page)
-        self.stack.removeWidget(self.settings_page)
-        self.settings_page = SettingsPage(self.config_service.config)
-        self.settings_page.apply_btn.clicked.connect(self.apply_settings)
-        self.settings_page.reset_btn.clicked.connect(self.reset_settings)
+        old_page = self.settings_page
+        self.stack.removeWidget(old_page)
+        old_page.deleteLater()
+        self.settings_page = SettingsPage(cfg)
+        self._wire_settings_page(self.settings_page)
         self.stack.insertWidget(idx, self.settings_page)
         self.stack.setCurrentWidget(self.settings_page)
+        # re-apply the live effects of the (now default) settings
+        from .services.logging_service import setup_logging
+
+        setup_logging(cfg.diagnostics_verbosity)
+        self.resize(cfg.window_width, cfg.window_height)
+        self._apply_theme(cfg.theme)
+        self._setup_media_shortcuts()
+        self._refresh_tray()
 
     def _player_js(self, action: str) -> None:
         js = player_action_js(action, self.browser_page.DOCK_PX)
         if js:
             attr = _TOGGLE_BUTTON_ATTRS.get(action)
             btn = getattr(self.player_bar, attr, None) if attr else None
+            if btn is None and action == "toggle":
+                btn = self.player_bar.play_btn
             try:
                 self.view.page().runJavaScript(
                     js, lambda ok, a=action, b=btn: self._on_action_result(a, ok, b)
@@ -662,6 +882,9 @@ class MainWindow(QMainWindow):
                 btn.blockSignals(True)
                 btn.setChecked(not btn.isChecked())
                 btn.blockSignals(False)
+            elif btn is not None and action == "toggle" and hasattr(btn, "set_playing"):
+                # undo the optimistic play/pause glyph flip from the press
+                btn.set_playing(not btn.playing)
             return
         # record which dispatch strategy fired (media toggle, selector,
         # or geometry fallback); playback state still comes from the
@@ -702,19 +925,35 @@ class MainWindow(QMainWindow):
         self._nav("home")
 
     def clear_site_data(self):
-        reply = QMessageBox.question(self, "Clear site data", "This will sign you out. Continue?")
+        reply = QMessageBox.question(
+            self,
+            "Clear site data",
+            "This will sign you out and restart the app. Continue?",
+        )
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
             import shutil as _sh
+
+            # Stop producing work against the profile, unload the page, then
+            # delete — deleting a live WebEngine profile's storage from
+            # underneath it corrupts state. The app quits right after.
+            self._np_timer.stop()
+            try:
+                self.view.setUrl(QUrl("about:blank"))
+            except Exception:
+                pass
             for sub in ("profile", "cache"):
                 p = self.profile_manager.profile_dir / sub
                 if p.exists():
                     _sh.rmtree(p, ignore_errors=True)
             self.profile_manager.ensure_dirs()
-            QMessageBox.information(self, "Done", "Site data cleared. Restart the app.")
         except Exception as exc:
             log.error("clear site data failed: %s", exc)
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _poll_now_playing(self):
         # Read-only probe of the page player state. The page DOM is never
@@ -725,13 +964,13 @@ class MainWindow(QMainWindow):
         try:
             self.view.page().runJavaScript(NOW_PLAYING_PROBE_JS, self._on_np_result)
             self.view.page().runJavaScript(PLAYBACK_MONITOR_JS, self._on_monitor_state)
-            if self._poll_count == 0:
-                # In manual-queue mode the page scrape must not replace the
-                # user-queued songs; otherwise mirror the page's up-next
-                # queue so the panel is never stale, visible or not.
-                if not self.queue_panel.manual_queue:
-                    self.view.page().runJavaScript(QUEUE_PROBE_JS, self._on_queue_result)
-                self._request_playlists()
+            # In manual-queue mode the page scrape must not replace the
+            # user-queued songs; otherwise mirror the page's up-next
+            # queue so the panel is never stale, visible or not.
+            if self._poll_count == 0 and not self.queue_panel.manual_queue:
+                self.view.page().runJavaScript(QUEUE_PROBE_JS, self._on_queue_result)
+                # Playlists are scraped on demand (button / playlists-page
+                # load), not every 5 s forever.
         except Exception as exc:
             log.warning("now-playing poll failed: %s", exc)
         if self.monitor.detect_stalled():
@@ -791,11 +1030,25 @@ class MainWindow(QMainWindow):
             # merely *loaded* (paused or not) counts — so the next playing
             # song is automatically added to the player queue as it starts.
             self.queue_panel.on_track(title, artist)
-        if title and title != self._track_key:
-            self._track_key = title
+        track_key = (title, artist)
+        # Artist metadata can arrive a poll after the title (or be absent):
+        # same title with a missing/newly-known artist is the same track —
+        # refresh the stored artist without restarting the pipeline, a
+        # spurious MPRIS track advance, or a playlist re-queue.
+        same_track_incomplete_artist = (
+            title == self._track_title
+            and (not artist or not self._track_artist or artist == self._track_artist)
+        )
+        if title and same_track_incomplete_artist and self._track_key != ("", ""):
+            if artist and not self._track_artist:
+                self._track_artist = artist
+                self._track_key = track_key
+                self.now_playing.set_track(title, artist)
+        elif title and track_key != self._track_key:
+            self._track_key = track_key
             self._track_title = title
             self._track_artist = artist
-            self.now_playing.set_track(title)
+            self.now_playing.set_track(title, artist)
             # a new track is being played: the pipeline restarts
             self.playback_diagnostics.note_track_selected()
             if self.mpris is not None:
@@ -804,8 +1057,25 @@ class MainWindow(QMainWindow):
             # only the one being played
             self._maybe_queue_current_playlist()
         self.player_bar.set_state(state)
+        if self.mpris is not None:
+            # Mirror toggle/volume evidence from the probe so the desktop
+            # never shows state the page does not have (and vice versa).
+            sync = getattr(self.mpris, "sync_state", None)
+            if sync is not None:
+                sync(
+                    shuffle=state.get("shuffle"),
+                    repeat=state.get("repeat"),
+                    volume=(
+                        (0.0 if state.get("muted") else state.get("volume"))
+                        if state.get("dur", 0) > 0
+                        else None
+                    ),
+                )
         self.now_playing.set_playing(playing)
     def _on_url_changed(self, url):
+        current = self.status_label.text()
+        if current in ("Playback failed", "Playback stalled", "Confirming playback…") or current.startswith("Loading"):
+            return
         self.status_label.setText(url.host())
 
     def _on_load_started(self):
@@ -813,7 +1083,7 @@ class MainWindow(QMainWindow):
         # A new document invalidates media events, positions, and pipeline
         # stages gathered from the previous one; reset both so stale
         # evidence is never attributed to the new page.
-        self.monitor.reset()
+        self.monitor.reset(notify=True)
         try:
             self.playback_diagnostics.note_navigation(self.current_url())
         except Exception as exc:
@@ -872,12 +1142,23 @@ class MainWindow(QMainWindow):
     def _on_render_terminated(self, status, code):
         self.playback_diagnostics.record_renderer_termination(status, code)
         log.error("render process terminated: status=%s code=%s", status, code)
-        QMessageBox.warning(self, "Renderer error", "Renderer stopped. Reloading.")
-        self.view.reload()
+        # Bounded reload: a persistently crashing page must not produce a
+        # modal/reload loop. After 3 terminations within a minute, stop
+        # reloading and say so in the status line (no modal dialogs).
+        import time as _time
+
+        now = _time.monotonic()
+        self._renderer_crashes = [t for t in self._renderer_crashes if now - t < 60.0]
+        self._renderer_crashes.append(now)
+        if len(self._renderer_crashes) >= 3:
+            self.status_label.setText("Renderer keeps crashing — reload stopped. Reload manually (Ctrl+R).")
+            return
+        self.status_label.setText("Renderer stopped — reloading…")
+        QTimer.singleShot(500, lambda: self.view.reload())
 
     def _on_download_requested(self, download):
         suggested = safe_filename(download.downloadFileName())
-        dest_dir = default_download_dir()
+        dest_dir = default_download_dir(self.config_service.config.download_dir)
         reply = QMessageBox.question(self, "Download file", f"Download {suggested} to {dest_dir}?")
         if reply != QMessageBox.StandardButton.Yes:
             download.cancel()
@@ -902,16 +1183,30 @@ class MainWindow(QMainWindow):
         for seq, slot in shortcuts.items():
             sc = QShortcut(QKeySequence(seq), self)
             sc.activated.connect(slot)
-        # media keys are safe: they cannot hijack typing in the page
+        self._setup_media_shortcuts()
+
+    def _setup_media_shortcuts(self) -> None:
+        """(Re)register hardware media keys, honoring media_keys_enabled.
+
+        MediaPlay/MediaPause map to the idempotent bridge actions (never a
+        blind toggle); only the dedicated toggle key toggles.
+        """
+        for sc in getattr(self, "_media_shortcuts", []):
+            sc.setEnabled(False)
+            sc.deleteLater()
+        self._media_shortcuts: list[QShortcut] = []
+        if not self.config_service.config.media_keys_enabled:
+            return
         for key, action in (
             (Qt.Key.Key_MediaPlay, "play"),
-            (Qt.Key.Key_MediaPause, "play"),
-            (Qt.Key.Key_MediaTogglePlayPause, "play"),
+            (Qt.Key.Key_MediaPause, "pause"),
+            (Qt.Key.Key_MediaTogglePlayPause, "toggle"),
             (Qt.Key.Key_MediaNext, "next"),
             (Qt.Key.Key_MediaPrevious, "previous"),
         ):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(lambda _checked=False, a=action: self._player_js(a))
+            self._media_shortcuts.append(shortcut)
 
     def _setup_tray(self):
         self.tray = None
@@ -919,7 +1214,7 @@ class MainWindow(QMainWindow):
         if not cfg.tray_enabled or not tray_available():
             return
         from PySide6.QtWidgets import QMenu
-        menu = QMenu()
+        menu = QMenu(self)
         show_act = menu.addAction("Show"); show_act.triggered.connect(self.show_and_raise)
         hide_act = menu.addAction("Hide"); hide_act.triggered.connect(self.hide)
         menu.addSeparator()
@@ -927,7 +1222,7 @@ class MainWindow(QMainWindow):
         prev_act = menu.addAction("Previous track")
         prev_act.triggered.connect(lambda: self._player_js("previous"))
         play_act = menu.addAction("Play/Stop")
-        play_act.triggered.connect(lambda: self._player_js("play"))
+        play_act.triggered.connect(lambda: self._player_js("toggle"))
         next_act = menu.addAction("Next track")
         next_act.triggered.connect(lambda: self._player_js("next"))
         menu.addSeparator()

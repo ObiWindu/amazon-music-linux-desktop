@@ -29,15 +29,18 @@ def redact_text(text: str) -> str:
 
 
 def sanitize_url(url: str) -> str:
-    # strip query params that may be sensitive; keep host/path
+    # strip query params that may be sensitive; keep host/path. Userinfo
+    # (user:password@) is dropped too — netloc would otherwise leak it.
     try:
         from urllib.parse import urlsplit, urlunsplit
         parts = urlsplit(url)
-        query = parts.query
-        if query:
-            # drop query entirely to avoid leaking params
-            query = ""
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = host
+        if parts.port:
+            netloc = f"{host}:{parts.port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
     except Exception:
         return url
 
@@ -46,7 +49,12 @@ class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             record.msg = redact_text(str(record.msg))
-            if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: redact_text(str(v)) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+            elif record.args:
                 record.args = tuple(redact_text(str(a)) if isinstance(a, str) else a for a in record.args)
         except Exception:
             pass

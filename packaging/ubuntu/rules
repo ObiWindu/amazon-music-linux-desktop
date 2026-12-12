@@ -5,6 +5,8 @@
 override_dh_auto_install:
 	install -d debian/amazon-music-desktop/usr/lib/python3/dist-packages
 	cp -r src/amazon_music_desktop debian/amazon-music-desktop/usr/lib/python3/dist-packages/
+	find debian/amazon-music-desktop/usr/lib/python3/dist-packages -type d -exec chmod 755 {} +
+	find debian/amazon-music-desktop/usr/lib/python3/dist-packages -type f -exec chmod 644 {} +
 	install -d debian/amazon-music-desktop/usr/bin
 	install -m 755 packaging/debian/amazon-music-desktop-launcher debian/amazon-music-desktop/usr/bin/amazon-music-desktop
 	install -d debian/amazon-music-desktop/usr/share/applications

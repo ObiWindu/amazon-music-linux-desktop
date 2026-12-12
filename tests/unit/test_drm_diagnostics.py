@@ -83,7 +83,7 @@ def test_find_usable_cdm_prefers_newest_user_component(tmp_path, monkeypatch):
     old.write_bytes(_elf_bytes(183) + b"\x00" * 16)
     (old.parent / "manifest.json").write_text(json.dumps({"version": "4.10.2662.3"}))
 
-    version_dir = home / ".config" / "Codex" / "WidevineCdm" / "4.10.3112.0"
+    version_dir = home / ".config" / "chromium" / "WidevineCdm" / "4.10.3112.0"
     new = version_dir / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
     new.parent.mkdir(parents=True)
     new.write_bytes(_elf_bytes(183) + b"\x00" * 16)
@@ -149,7 +149,7 @@ def test_ensure_widevine_user_dir_updates_old_system_link(tmp_path, monkeypatch)
     old.write_bytes(_elf_bytes(183) + b"\x00" * 16)
     (old.parent / "manifest.json").write_text(json.dumps({"version": "4.10.2662.3"}))
 
-    version_dir = home / ".config" / "Codex" / "WidevineCdm" / "4.10.3112.0"
+    version_dir = home / ".config" / "chromium" / "WidevineCdm" / "4.10.3112.0"
     new = version_dir / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
     new.parent.mkdir(parents=True)
     new.write_bytes(_elf_bytes(183) + b"\x00" * 16)
@@ -193,7 +193,7 @@ def test_ensure_widevine_user_dir_updates_system_widevinecdm_link(tmp_path, monk
     old.write_bytes(_elf_bytes(183) + b"\x00" * 16)
     (system_dir / "manifest.json").write_text(json.dumps({"version": "4.10.2662.3"}))
 
-    version_dir = home / ".config" / "Codex" / "WidevineCdm" / "4.10.3112.0"
+    version_dir = home / ".config" / "chromium" / "WidevineCdm" / "4.10.3112.0"
     new = version_dir / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
     new.parent.mkdir(parents=True)
     new.write_bytes(_elf_bytes(183) + b"\x00" * 16)
@@ -224,7 +224,7 @@ def test_ensure_widevine_user_dir_keeps_custom_link(tmp_path, monkeypatch):
     import amazon_music_desktop.browser.drm_diagnostics as d
 
     home = tmp_path / "home"
-    version_dir = home / ".config" / "Codex" / "WidevineCdm" / "4.10.3112.0"
+    version_dir = home / ".config" / "chromium" / "WidevineCdm" / "4.10.3112.0"
     new = version_dir / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
     new.parent.mkdir(parents=True)
     new.write_bytes(_elf_bytes(183) + b"\x00" * 16)
@@ -466,7 +466,7 @@ def test_ensure_widevine_user_dir_writes_all_engine_lookup_names(tmp_path, monke
     import amazon_music_desktop.browser.drm_diagnostics as d
 
     home = tmp_path / "home"
-    version_dir = home / ".config" / "Codex" / "WidevineCdm" / "4.10.3112.0"
+    version_dir = home / ".config" / "chromium" / "WidevineCdm" / "4.10.3112.0"
     new = version_dir / "_platform_specific" / "linux_arm64" / "libwidevinecdm.so"
     new.parent.mkdir(parents=True)
     new.write_bytes(_elf_bytes(183) + b"\x00" * 16)

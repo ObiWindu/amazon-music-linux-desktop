@@ -16,13 +16,15 @@ jobs:
       - name: Install deps
         run: |
           python -m pip install --upgrade pip
-          pip install ruff mypy pytest pytest-qt pyside6
+          # Pinned for reproducibility: unpinned latest tool releases have
+          # broken this job before (new lint rules / PySide6 stub changes).
+          pip install ruff==0.17.7 mypy==2.4.1 pytest pytest-qt==4.5.0 pyside6==6.12.1
       - name: Lint
         run: ruff check src tests
       - name: Type check
         run: mypy src --ignore-missing-imports
-      - name: Unit & security tests
-        run: python -m pytest tests/unit tests/security -q
+      - name: Unit, security & packaging-metadata tests
+        run: python -m pytest tests/unit tests/security tests/packaging -q
 
   integration:
     runs-on: ubuntu-24.04
@@ -51,6 +53,14 @@ jobs:
             libwebp7 libwebpdemux2 libwebpmux3 libopus0 liblcms2-2 \
             libminizip1 libsnappy1v5 fonts-liberation
           python -m pip install --upgrade pip
-          pip install pytest pytest-qt pyside6
+          pip install pytest pytest-qt==4.5.0 pyside6==6.12.1
       - name: Integration tests
         run: xvfb-run -a python -m pytest tests/integration -q
+
+  packaging:
+    # Builds the source tarball + Arch/RPM/DEB packages on every push/PR
+    # (artifacts are attached to the run); the same workflow creates the
+    # GitHub Release when a version tag is pushed.
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: read

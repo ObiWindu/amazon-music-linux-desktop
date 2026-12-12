@@ -52,7 +52,7 @@ _NATIVE_PLATFORM_DIR: dict[str, str] = {
 
 def _native_platform_dir() -> str:
     """Return the single Widevine platform dir matching this host."""
-    return _NATIVE_PLATFORM_DIR.get(platform.machine().lower(), "linux_arm64")
+    return _NATIVE_PLATFORM_DIR.get(platform.machine().lower(), "linux_x64")
 
 # JS probe: goes one step beyond key-system detection by creating MediaKeys
 # and a MediaKeySession, which forces Chromium to instantiate the CDM.
@@ -167,15 +167,29 @@ def cdm_version(cdm: Path | None = None) -> str:
     return version if isinstance(version, str) and version else "unknown"
 
 
+_KNOWN_BROWSER_CONFIG_DIRS: tuple[str, ...] = (
+    "chromium",
+    "google-chrome",
+    "google-chrome-beta",
+    "chromium-browser",
+)
+
+
 def _widevine_roots() -> list[Path]:
-    """Return system and per-application WidevineCdm directories."""
+    """Return system and known-browser WidevineCdm directories.
+
+    Only known Chromium-browser config dirs are trusted as CDM sources:
+    globbing every app's config dir would let any local application plant
+    a binary that selection prefers and that is then symlinked into the
+    browser lookup paths.
+    """
     home = Path.home()
     roots: list[Path] = [WIDEVINE_CDM_DIR, *BUNDLED_CDM_DIRS]
     for base in (home / ".config", home / ".local" / "share"):
-        try:
-            roots.extend(sorted(base.glob("*/WidevineCdm")))
-        except OSError:
-            continue
+        for name in _KNOWN_BROWSER_CONFIG_DIRS:
+            candidate = base / name / "WidevineCdm"
+            if candidate.is_dir():
+                roots.append(candidate)
     seen: set[str] = set()
     unique: list[Path] = []
     for root in roots:
@@ -346,7 +360,14 @@ def _strip_widevine_flags(existing: str) -> str:
     )
 
 
-def configure_widevine() -> Path | None:
+class _UnsetType:
+    """Sentinel type distinguishing 'argument omitted' from explicit None."""
+
+
+_CDM_UNSET = _UnsetType()
+
+
+def configure_widevine(cdm: Path | None | _UnsetType = _CDM_UNSET) -> Path | None:
     """Point QtWebEngine at the newest Widevine CDM before it initializes.
 
     Must run before QApplication is constructed (Chromium reads
@@ -364,20 +385,20 @@ def configure_widevine() -> Path | None:
     configuration: it is dropped (with a warning) and replaced instead
     of launching with a CDM Chromium cannot load.
     """
-    cdm = find_usable_cdm()
+    resolved: Path | None = find_usable_cdm() if isinstance(cdm, _UnsetType) else cdm
     current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
     if WIDEVINE_CDM_FLAG in current and _explicit_cdm() is None:
         stale = current.strip()
         current = _strip_widevine_flags(current)
         log.warning("dropping stale Widevine CDM flag: %r", stale)
-    updated = build_widevine_flags(cdm, current)
+    updated = build_widevine_flags(resolved, current)
     if updated != current:
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = updated
-    if cdm is None:
+    if resolved is None:
         log.warning("no usable Widevine CDM found; protected playback will fail")
     else:
-        log.info("using Widevine CDM %s at %s", cdm_version(cdm), cdm)
-    return cdm
+        log.info("using Widevine CDM %s at %s", cdm_version(resolved), resolved)
+    return resolved
 
 
 def detect_freeworld() -> bool | None:
@@ -462,7 +483,26 @@ def _elf_arch(path: Path) -> str:
         return f"error:{exc}"
 
 
+_LDD_CACHE: dict[tuple[str, int, int], tuple[bool, str]] = {}
+
+
 def _ldd(path: Path) -> tuple[bool, str]:
+    try:
+        st = path.stat()
+        key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _LDD_CACHE:
+        return _LDD_CACHE[key]
+    result = _ldd_uncached(path)
+    if key is not None:
+        if len(_LDD_CACHE) >= 16:
+            _LDD_CACHE.clear()
+        _LDD_CACHE[key] = result
+    return result
+
+
+def _ldd_uncached(path: Path) -> tuple[bool, str]:
     try:
         proc = subprocess.run(["ldd", str(path)], capture_output=True, text=True, timeout=30, check=False)
         out = (proc.stdout + proc.stderr).strip()
@@ -552,7 +592,7 @@ def _is_managed_cdm(path: Path) -> bool:
     return False
 
 
-def ensure_widevine_user_dir() -> None:
+def ensure_widevine_user_dir() -> Path | None:
     """Point user-level WidevineCdm dirs at the newest usable CDM.
 
     QtWebEngine and Chromium discover Widevine through these directories.
@@ -573,7 +613,7 @@ def ensure_widevine_user_dir() -> None:
     """
     cdm = find_usable_cdm()
     if cdm is None:
-        return
+        return None
     try:
         selected = cdm.resolve()
     except OSError:
@@ -604,11 +644,15 @@ def ensure_widevine_user_dir() -> None:
                 elif not link.exists():
                     link.symlink_to(cdm)
                     changed = True
-            if changed or not (target / "manifest.json").exists():
+            # Only write a manifest when we actually changed a link: writing
+            # one derived from the selected CDM next to a pre-existing
+            # custom binary would misdescribe that binary's version.
+            if changed:
                 _write_user_manifest(target, cdm)
                 log.info("updated user-level WidevineCdm dir %s -> %s", target, cdm)
         except OSError as exc:
             log.debug("could not prepare widevine dir %s: %s", target, exc)
+    return cdm
 
 
 CDM_ARCH_FOR_HOST: dict[str, str] = {"x86_64": "x64", "aarch64": "arm64"}
@@ -674,15 +718,16 @@ def cdm_install_status(cdm: Path | None) -> str:
     if arch == "not-elf":
         return "LIBRARY_MISSING"
     host = _host_elf_arch()
-    if host is not None and arch in ("aarch64", "x86_64") and arch != host:
+    if host is not None and arch != host:
         return "ARCH_INCOMPATIBLE"
-    manifest = _manifest_for(cdm)
-    if not manifest:
+    if host is None and (arch.startswith(("error:", "unknown("))):
+        return "ARCH_INCOMPATIBLE"
+    if not validate_cdm_manifest(cdm).ok:
         return "MANIFEST_INVALID"
     return "READY"
 
 
-def cdm_inventory() -> list[dict[str, Any]]:
+def cdm_inventory(selected: Path | None | _UnsetType = _CDM_UNSET) -> list[dict[str, Any]]:
     """All discoverable CDM binaries with validation details.
 
     Each entry records the manifest version (when present), the actual ELF
@@ -691,7 +736,8 @@ def cdm_inventory() -> list[dict[str, Any]]:
     newest because the license server rejected the old 2022 ARM64 build.
     """
     host = _host_elf_arch()
-    selected = find_usable_cdm()
+    if isinstance(selected, _UnsetType):
+        selected = find_usable_cdm()
     entries: list[dict[str, Any]] = []
     for path in _candidate_paths():
         try:
@@ -921,14 +967,15 @@ def _selection_eligible(candidate: Path) -> bool:
     return _is_engine_default_path(candidate)
 
 
-def cdm_version_comparison() -> dict[str, Any]:
+def cdm_version_comparison(selected: Path | None | _UnsetType = _CDM_UNSET) -> dict[str, Any]:
     """Compare system vs selected vs flag-passed CDM (remediation spec 4.4).
 
     The CDM Qt WebEngine actually loaded is not observable through public
     APIs; the live CDM session probe in the diagnostics dialog is the check
     for that, and its result is recorded in the playback pipeline.
     """
-    selected = find_usable_cdm()
+    if isinstance(selected, _UnsetType):
+        selected = find_usable_cdm()
     system_present = CDM_PATH.is_file()
     return {
         "system_cdm": {
@@ -941,7 +988,7 @@ def cdm_version_comparison() -> dict[str, Any]:
             "version": cdm_version(selected) if selected else None,
         },
         "flag_passed": build_widevine_flags(selected, "") if selected else None,
-        "candidates": cdm_inventory(),
+        "candidates": cdm_inventory(selected),
         "qt_webengine_loaded": (
             "not directly observable through Qt APIs; use the live CDM session "
             "probe plus the 'Observed mapped CDM' process-tree scan in diagnostics"
@@ -949,8 +996,8 @@ def cdm_version_comparison() -> dict[str, Any]:
     }
 
 
-def run_stage_a() -> StageResult:
-    return check_library_presence(find_usable_cdm() or CDM_PATH)
+def run_stage_a(cdm: Path | None = None) -> StageResult:
+    return check_library_presence(cdm or find_usable_cdm() or CDM_PATH)
 
 
 def format_stage(result: StageResult) -> str:

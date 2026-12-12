@@ -51,17 +51,33 @@ _GLYPH_TO_ICON = {
 }
 
 
+def _safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return numeric if math.isfinite(numeric) else default
+
+
 def format_time(seconds: float) -> str:
-    total = max(0, int(seconds))
+    total = max(0, int(_safe_float(seconds)))
+    if total >= 3600:
+        return f"{total // 3600}:{(total % 3600) // 60:02d}:{total % 60:02d}"
     return f"{total // 60}:{total % 60:02d}"
 
 
 def clamp01(value: float) -> float:
-    if value <= 0:
+    try:
+        raw = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
         return 0.0
-    if value >= 1:
+    if math.isnan(raw):
+        return 0.0
+    if raw <= 0:
+        return 0.0
+    if raw >= 1:
         return 1.0
-    return float(value)
+    return raw
 
 
 class TransportButton(QAbstractButton):
@@ -449,6 +465,7 @@ class PlayerBar(QFrame):
         self.setFixedHeight(92)
         self._vol_dragging = False
         self._vol_sent: int | None = None
+        self._vol_sent_at = 0.0
         self._duration = 0.0
         # Time-bar interpolation: the page probe refreshes the position once
         # per second; between polls the bar extrapolates from the last anchor
@@ -537,8 +554,10 @@ class PlayerBar(QFrame):
         self._emit_volume(self.vol_slider.value())
 
     def _maybe_emit_volume(self, value: int) -> None:
-        if self._vol_dragging:
-            self._emit_volume(value)
+        # Emit for drags *and* keyboard/stepper changes (the latter never
+        # set _vol_dragging); _emit_volume dedupes by distinct value and
+        # programmatic sync in set_state blocks signals, so no loop.
+        self._emit_volume(value)
 
     def _emit_volume(self, value: int) -> None:
         # One page update per distinct value: a click emits exactly once, a
@@ -546,6 +565,7 @@ class PlayerBar(QFrame):
         value = int(value)
         if value != self._vol_sent:
             self._vol_sent = value
+            self._vol_sent_at = time.monotonic()
             self.volume_changed.emit(value)
 
     def _set_muted(self, muted: bool) -> None:
@@ -576,8 +596,8 @@ class PlayerBar(QFrame):
         """
         title = state.get("title") or ""
         artist = state.get("artist") or ""
-        cur = float(state.get("cur") or 0)
-        dur = float(state.get("dur") or 0)
+        cur = _safe_float(state.get("cur") or 0)
+        dur = _safe_float(state.get("dur") or 0)
         paused = bool(state.get("paused", True))
         playing = not paused
 
@@ -617,8 +637,12 @@ class PlayerBar(QFrame):
         self.time_cur.setText(format_time(cur))
         self.time_total.setText(format_time(dur) if dur > 0 else "0:00")
 
-        if dur > 0 and not self._vol_dragging:
-            volume = float(state.get("volume", self.vol_slider.value() / 100))
+        # Skip the volume/mute sync briefly after a user-sent change: the
+        # next probe may still report the pre-change page volume, and
+        # echoing it back would snap the user's drag to the stale value.
+        recent_user_volume = (time.monotonic() - self._vol_sent_at) < 2.0
+        if dur > 0 and not self._vol_dragging and not recent_user_volume:
+            volume = _safe_float(state.get("volume", self.vol_slider.value() / 100), self.vol_slider.value() / 100)
             self.vol_slider.blockSignals(True)
             self.vol_slider.setValue(int(clamp01(volume) * 100))
             self.vol_slider.blockSignals(False)

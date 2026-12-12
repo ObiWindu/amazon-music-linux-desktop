@@ -272,3 +272,12 @@ def test_volume_syncs_while_track_loaded(qapp):
     bar = PlayerBar()
     bar.set_state({"title": "x", "cur": 10.0, "dur": 200.0, "paused": False, "volume": 0.4})
     assert bar.vol_slider.value() == 40
+
+
+def test_format_time_and_clamp01_non_finite():
+    assert format_time(float("nan")) == "0:00"
+    assert format_time(float("inf")) == "0:00"
+    assert format_time(-5) == "0:00"
+    assert format_time(3661) == "1:01:01"
+    assert clamp01(float("nan")) == 0.0
+    assert clamp01(float("inf")) == 1.0

@@ -1,0 +1,37 @@
+/* Light-theme overrides appended after app.qss (dark base). */
+QMainWindow, QDialog {
+    background: #f4f2fa;
+    color: #241d47;
+}
+QLabel {
+    color: #241d47;
+}
+QComboBox, QSpinBox, QLineEdit, QTextEdit, QListWidget {
+    background: #ffffff;
+    color: #241d47;
+    border: 1px solid #cfc6ea;
+    selection-background-color: #7c6af7;
+    selection-color: #ffffff;
+}
+QComboBox QAbstractItemView {
+    background: #ffffff;
+    color: #241d47;
+    selection-background-color: #7c6af7;
+}
+QPushButton {
+    background: #e6e1f5;
+    color: #241d47;
+    border: 1px solid #cfc6ea;
+}
+QPushButton:hover {
+    background: #d9d0f2;
+}
+QMenu {
+    background: #ffffff;
+    color: #241d47;
+    border: 1px solid #cfc6ea;
+}
+QMenuBar, QStatusBar, QToolBar {
+    background: #ece8f8;
+    color: #241d47;
+}

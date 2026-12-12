@@ -8,6 +8,7 @@ reporting events through Qt's normal JavaScript evaluation channel.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -77,14 +78,15 @@ PLAYBACK_MONITOR_JS = (
     "(function(){"
     "window.__amdPlaybackMonitor = window.__amdPlaybackMonitor || {"
     "events:[], state:'IDLE', position:0, duration:0, lastEvent:null, "
-    "lastEventTime:0, mediaSession:null, error:null};"
+    "lastEventTime:0, mediaSession:null, error:null, seq:0};"
     "var m=window.__amdPlaybackMonitor;"
     "function record(name, el){"
     "var now=Date.now()/1000;"
+    "m.seq=(m.seq||0)+1;"
     "m.lastEvent=name; m.lastEventTime=now;"
     "if(el){m.position=Number.isFinite(el.currentTime)?el.currentTime:0;"
     "m.duration=Number.isFinite(el.duration)?el.duration:0;}"
-    "m.events.push({name:name, time:now, position:m.position, duration:m.duration});"
+    "m.events.push({seq:m.seq, name:name, time:now, position:m.position, duration:m.duration});"
     "if(m.events.length>200)m.events=m.events.slice(-200);"
     "}"
     "function attach(el){"
@@ -164,6 +166,8 @@ class PlaybackMonitor:
         self._page = page
         self._known_states = set(PlaybackState)
         self._browser_cursor = 0.0
+        self._browser_seq = 0
+        self._browser_seen_at_cursor: set[tuple[Any, Any, Any]] = set()
 
     @property
     def state(self) -> PlaybackState:
@@ -260,17 +264,20 @@ class PlaybackMonitor:
         try:
             if position is not None:
                 new_position = float(position)
-                if new_position != self._position:
-                    progressed = True
-                self._position = new_position
+                if math.isfinite(new_position):
+                    # Only genuine position movement feeds the stall
+                    # watchdog: a duration change (metadata arriving) or a
+                    # seek to the same frozen position must not.
+                    if new_position != self._position:
+                        progressed = True
+                    self._position = max(0.0, new_position)
         except (TypeError, ValueError):
             pass
         try:
             if duration is not None:
                 new_duration = float(duration)
-                if new_duration != self._duration:
-                    progressed = True
-                self._duration = new_duration
+                if math.isfinite(new_duration):
+                    self._duration = max(0.0, new_duration)
         except (TypeError, ValueError):
             pass
         now = time.time() if timestamp is None else float(timestamp)
@@ -318,7 +325,15 @@ class PlaybackMonitor:
             media_session = payload.get("media_session", payload.get("mediaSession", media_session))
             details = payload.get("details", details)
 
-        now = time.time() if timestamp is None else float(timestamp)
+        if timestamp is None:
+            now = time.time()
+        else:
+            try:
+                now = float(timestamp)
+            except (TypeError, ValueError):
+                now = time.time()
+            if not math.isfinite(now):
+                now = time.time()
         previous_position = self._position
         if position is not None or duration is not None:
             self.update_position(position, duration, timestamp=now)
@@ -449,7 +464,8 @@ class PlaybackMonitor:
     def is_stalled(self, now: float | None = None, timeout: float | None = None) -> bool:
         return self.detect_stalled(now, timeout)
 
-    def reset(self) -> None:
+    def reset(self, *, notify: bool = False) -> None:
+        previous = self._state
         self._state = PlaybackState.IDLE
         self._confirmed = False
         self._position = 0.0
@@ -463,6 +479,13 @@ class PlaybackMonitor:
         self._events = []
         self._media_elements = []
         self._browser_cursor = 0.0
+        self._browser_seq = 0
+        self._browser_seen_at_cursor = set()
+        if notify and previous != PlaybackState.IDLE and self._on_state_changed is not None:
+            try:
+                self._on_state_changed(self._state)
+            except Exception:
+                pass
 
     def publish_state(self, callback: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         payload = {
@@ -508,9 +531,31 @@ class PlaybackMonitor:
                     ts = float(item.get("time") or 0.0)
                 except (TypeError, ValueError):
                     continue
-                if ts <= self._browser_cursor:
-                    continue  # already replayed
-                self._browser_cursor = ts
+                if not math.isfinite(ts):
+                    continue
+                seq_raw = item.get("seq")
+                try:
+                    seq = int(seq_raw) if seq_raw is not None else None
+                except (TypeError, ValueError):
+                    seq = None
+                if seq is not None:
+                    if seq <= self._browser_seq:
+                        continue  # already replayed
+                    self._browser_seq = seq
+                else:
+                    # Legacy payloads without a sequence number: dedupe by
+                    # (timestamp, name, position, duration) fingerprint so
+                    # distinct events sharing a millisecond are not lost,
+                    # while the same event replayed next poll is skipped.
+                    if ts < self._browser_cursor:
+                        continue
+                    fingerprint = (name, item.get("position"), item.get("duration"))
+                    if ts == self._browser_cursor and fingerprint in self._browser_seen_at_cursor:
+                        continue
+                    if ts > self._browser_cursor:
+                        self._browser_cursor = ts
+                        self._browser_seen_at_cursor = set()
+                    self._browser_seen_at_cursor.add(fingerprint)
                 self.handle_event(
                     name,
                     timestamp=ts,

@@ -266,10 +266,11 @@ Suggested layout:
     │       │   └── desktop_integration.py
     │       ├── ui/
     │       │   ├── __init__.py
-    │       │   ├── toolbar.py
-    │       │   ├── settings_dialog.py
     │       │   ├── diagnostics_dialog.py
-    │       │   └── about_dialog.py
+    │       │   ├── player_bar.py
+    │       │   ├── queue_panel.py
+    │       │   ├── settings_page.py
+    │       │   └── now_playing.py
     │       └── resources/
     │           ├── icons/
     │           └── styles/
