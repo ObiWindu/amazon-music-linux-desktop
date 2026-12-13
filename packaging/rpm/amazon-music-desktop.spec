@@ -6,7 +6,7 @@
 %endif
 
 Name:           amazon-music-desktop
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Desktop client for Amazon Music
 License:        %{?bundled_cdm:MIT AND Proprietary}%{!?bundled_cdm:MIT}

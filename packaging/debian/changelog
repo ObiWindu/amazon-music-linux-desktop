@@ -1,3 +1,14 @@
+amazon-music-desktop (0.2.0-1) unstable; urgency=medium
+
+  * Aurora UI revamp: design system with dark/light themes, responsive
+    sidebar/header layout, queue manager with stable occurrence identity,
+    redesigned queue panel, player bar, settings and diagnostics.
+  * Playback: PLAY_REQUESTED state, MPRIS no longer reports Playing for
+    unconfirmed position-frozen playback.
+  * Hardened diagnostic redaction for nested/sensitive-keyed data.
+
+ -- Aurora <aurora@example.com>  Sun, 13 Dec 2026 21:30:00 +0000
+
 amazon-music-desktop (0.1.0-1) unstable; urgency=medium
 
   * Initial release.
