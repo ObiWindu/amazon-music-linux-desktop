@@ -182,7 +182,83 @@ class DiagnosticsDialog(QDialog):
             return
         QTimer.singleShot(1500, self._cdm_poll)
 
+    # Visual pipeline + DRM ladder (spec 5.10/4.6): each stage shows a
+    # status word (never colour alone), a short explanation, and the next
+    # action. Evidence rules: a generic CDM session (UAT-style) success is
+    # never presented as Amazon authorization.
+    _PIPELINE_STAGES = (
+        ("amazon_music_page_loaded", "Amazon page", "Open Home from the sidebar, then re-run."),
+        ("track_selection_initiated", "Media request", "Start a track in the page or double-click a playlist."),
+        ("encrypted_media_detected", "EME negotiation", "Play a protected track; encrypted-media events appear here."),
+        ("cdm_initialization_attempted", "Widevine CDM", "Run 'Test CDM session' below."),
+        ("license_acquisition_attempted", "License authorization", "Sign in, then play a track; check the log for license responses."),
+        ("media_decoding_started", "Media decoding", "If stuck here, the position will not advance — see Troubleshooting."),
+        ("audio_output_started", "Audio output", "Check PipeWire/PulseAudio and the system volume."),
+    )
+
+    @staticmethod
+    def _status_word(status: str) -> str:
+        return {
+            "VERIFIED": "[PASS]",
+            "FAILED": "[FAIL]",
+            "UNKNOWN": "[NOT TESTED]",
+            "NOT_APPLICABLE": "[--]",
+        }.get(str(status).upper(), "[NOT TESTED]")
+
+    def _visual_report(self, diagnostics, selected_cdm, comparison, observed) -> list[str]:
+        lines = ["=== Playback pipeline ==="]
+        for stage_name, label, action in self._PIPELINE_STAGES:
+            stage = diagnostics.pipeline.get(stage_name) if diagnostics is not None else None
+            status = stage.status.value if stage is not None else "UNKNOWN"
+            word = self._status_word(status)
+            if status in ("UNKNOWN", "NOT_APPLICABLE") or stage is None:
+                lines.append(f"{label:<24} {word:<12} {action}")
+            else:
+                lines.append(f"{label:<24} {word:<12} {stage.error or ''}".rstrip())
+        lines.append("")
+        lines.append("=== DRM stages (honest ladder) ===")
+        ladder: list[tuple[str, bool | None, str]] = []
+        ladder.append(("1. CDM discovered", selected_cdm is not None,
+                       f"selected: {selected_cdm or 'none'}"))
+        arch_ok = None
+        for cand in comparison.get("candidates", []):
+            if cand.get("selected"):
+                arch_ok = bool(cand.get("arch_match")) and bool(cand.get("manifest_valid", True))
+        ladder.append(("2. CDM architecture + manifest verified", arch_ok,
+                       "install the host-architecture CDM package" if arch_ok is False else ""))
+        ladder.append(("3. CDM loaded by Qt WebEngine", bool(observed) if observed is not None else None,
+                       "run 'Test CDM session', then re-run diagnostics" if not observed else ""))
+        session_ok = getattr(self, "_cdm_probe_ok", None)
+        ladder.append(("4. MediaKeys created", session_ok, "see 'Test CDM session' result below"))
+        ladder.append(("5. MediaKeySession created", session_ok, "generic session success does not prove Amazon authorization"))
+        ladder.append(("6. Generic (UAT) license accepted", None, "not tested by this app — do not treat as Amazon proof"))
+        lic = diagnostics.pipeline.get("license_acquisition_attempted") if diagnostics is not None else None
+        amazon_ok = None
+        if lic is not None and lic.status.value == "FAILED":
+            amazon_ok = False
+        elif lic is not None and lic.status.value == "VERIFIED":
+            amazon_ok = True
+        ladder.append(("7. Amazon license accepted", amazon_ok,
+                       "only confirmed by real protected playback with your account"))
+        def _stage_truth(stage_name: str):
+            stage = diagnostics.pipeline.get(stage_name) if diagnostics is not None else None
+            if stage is None or stage.status.value == "UNKNOWN":
+                return None
+            return stage.status.value == "VERIFIED"
+
+        ladder.append(("8. Protected audio decoded", _stage_truth("media_decoding_started"), ""))
+        ladder.append(("9. Audio output confirmed", _stage_truth("audio_output_started"),
+                       "requires the playback position to actually advance"))
+        for label, ok, note in ladder:
+            word = "[PASS]" if ok is True else ("[FAIL]" if ok is False else "[NOT TESTED]")
+            lines.append(f"{label:<44} {word:<12} {note}".rstrip())
+        lines.append("Note: stage 5/6 success is a generic CDM check only. "
+                     "Amazon authorization is proven solely by audible protected playback.")
+        lines.append("")
+        return lines
+
     def _cdm_finish(self, message: str, ok: bool | None = None) -> None:
+        self._cdm_probe_ok = ok
         # Live evidence from the CDM session probe feeds the pipeline model:
         # success here proves the CDM loads, nothing more.
         diagnostics = self._playback_diagnostics
@@ -347,7 +423,8 @@ class DiagnosticsDialog(QDialog):
         diagnostics = self._playback_diagnostics or PlaybackDiagnostics()
         lines.append("")
         lines.append(diagnostics.to_report())
-        self.text.setPlainText("\n".join(lines))
+        header = self._visual_report(diagnostics, selected_cdm, comparison, observed)
+        self.text.setPlainText("\n".join(header + lines))
         self._ran = True
 
     def build_report(self) -> str:

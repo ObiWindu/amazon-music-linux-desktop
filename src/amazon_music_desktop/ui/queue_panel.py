@@ -40,18 +40,23 @@ wrong, now correct:
 from __future__ import annotations
 
 import json
+import random
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QVBoxLayout,
 )
+
+from ..player.queue_manager import EntryState, QueueManager
 
 ACCENT = "#7c6af7"
 ROW_BACKGROUND = "#31324a"
@@ -136,6 +141,24 @@ class QueuePanel(QFrame):
         self.clear_btn.clicked.connect(self._on_clear_clicked)
         header_row.addWidget(self.clear_btn)
         layout.addLayout(header_row)
+        self.subtitle = QLabel("Up next — mirrors the Amazon page player")
+        self.subtitle.setObjectName("queueSubtitle")
+        self.subtitle.setStyleSheet("color: #8d84b8; font-size: 11px;")
+        self.subtitle.setWordWrap(True)
+        layout.addWidget(self.subtitle)
+        tools_row = QHBoxLayout()
+        self.clear_upcoming_btn = QPushButton("Clear next")
+        self.clear_upcoming_btn.setObjectName("queueClearUpcomingButton")
+        self.clear_upcoming_btn.setToolTip("Remove staged/upcoming tracks (keeps the playing track and history)")
+        self.clear_upcoming_btn.clicked.connect(self.clear_upcoming)
+        self.shuffle_btn = QPushButton("Shuffle")
+        self.shuffle_btn.setObjectName("queueShuffleButton")
+        self.shuffle_btn.setToolTip("Shuffle only the tracks after the current one")
+        self.shuffle_btn.clicked.connect(lambda: self.shuffle_upcoming())
+        tools_row.addWidget(self.clear_upcoming_btn)
+        tools_row.addWidget(self.shuffle_btn)
+        tools_row.addStretch(1)
+        layout.addLayout(tools_row)
         self.note = QLabel("No songs yet — press play")
         self.note.setObjectName("queueNote")
         self.note.setStyleSheet("color: #b8aee6; font-size: 11px;")
@@ -146,8 +169,20 @@ class QueuePanel(QFrame):
         self.list.setStyleSheet(
             "background: #221d38; color: #e8e4ff; border: none; outline: none;"
         )
-        self.list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._show_context_menu)
+        self.list.installEventFilter(self)
+        try:
+            self.list.model().rowsMoved.connect(lambda *_a: self._after_reorder())
+        except Exception:
+            pass
         layout.addWidget(self.list, 1)
+        # Pure-Python mirror of the rows (player.queue_manager); kept in
+        # sync after every mutation so ordering logic is testable without Qt.
+        self.queue_manager = QueueManager()
         self._current_uid: int | None = None
         # Kept for callers/debug that read the last current label; row
         # identity itself is the entry uid above, never this string.
@@ -419,10 +454,183 @@ class QueuePanel(QFrame):
         self._sync_note()
 
     def _sync_note(self) -> None:
+        self._sync_queue_manager()
         if self.has_songs():
             self.set_note(self._queue_notice)
         else:
             self.set_note("No songs yet — press play")
+
+    def _sync_queue_manager(self) -> None:
+        """Rebuild the pure-Python QueueManager mirror from the list rows."""
+        manager = getattr(self, "queue_manager", None)
+        if manager is None:
+            return
+        manager.clear()
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            entry = self._entry(item) or {}
+            state_name = str(entry.get("state") or "upcoming")
+            try:
+                state = EntryState(state_name)
+            except ValueError:
+                state = EntryState.UPCOMING
+            created = manager.add_track(
+                str(entry.get("title") or item.text()),
+                str(entry.get("artist") or ""),
+                track_id=str(entry.get("track_id") or "") or None,
+                album=str(entry.get("album") or "") or None,
+                source="playlist" if state == EntryState.STAGED else "page",
+                state=state,
+            )
+            if created is not None:
+                # Keep the panel uid as the manager entry id (as text) so
+                # panel <-> manager identities line up for callers.
+                created.entry_id = str(entry.get("uid")) if entry.get("uid") is not None else created.entry_id
+                if entry.get("uid") is not None and entry.get("uid") == self._current_uid:
+                    manager.current_entry_id = created.entry_id
+
+    def _after_reorder(self) -> None:
+        self._highlight_current()
+        self._sync_note()
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            obj is self.list
+            and event.type() == event.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
+            and self.remove_selected()
+        ):
+            return True
+        return super().eventFilter(obj, event)
+
+    # -- row operations (spec 5.7) ------------------------------------------
+
+    def _selected_row(self) -> int:
+        return self.list.currentRow()
+
+    def remove_entry(self, uid) -> bool:
+        for index in range(self.list.count()):
+            entry = self._entry(self.list.item(index))
+            if entry is not None and entry.get("uid") == uid:
+                return self._remove_at(index)
+        return False
+
+    def _remove_at(self, index: int) -> bool:
+        if index < 0 or index >= self.list.count():
+            return False
+        entry = self._entry(self.list.item(index))
+        if entry is not None and entry.get("uid") == self._current_uid:
+            self._current_uid = None
+            self._current_key = ""
+        item = self.list.takeItem(index)
+        del item
+        self._highlight_current()
+        self._sync_note()
+        return True
+
+    def remove_selected(self) -> bool:
+        return self._remove_at(self._selected_row())
+
+    def move_selected(self, delta: int) -> bool:
+        row = self._selected_row()
+        target = row + int(delta)
+        if row < 0 or target < 0 or target >= self.list.count():
+            return False
+        item = self.list.takeItem(row)
+        self.list.insertItem(target, item)
+        self.list.setCurrentRow(target)
+        self._after_reorder()
+        return True
+
+    def clear_upcoming(self) -> int:
+        """Remove staged/upcoming rows (keeps current + played history)."""
+        removed = 0
+        for index in range(self.list.count() - 1, -1, -1):
+            entry = self._entry(self.list.item(index))
+            if entry is None or entry.get("uid") == self._current_uid:
+                continue
+            if entry.get("state") in ("staged", "upcoming"):
+                item = self.list.takeItem(index)
+                del item
+                removed += 1
+        if removed:
+            self._highlight_current()
+            self._sync_note()
+        return removed
+
+    def shuffle_upcoming(self, seed: int | None = None) -> int:
+        """Shuffle staged/upcoming rows after the current/last-played anchor."""
+        anchor = self._current_row_index()
+        if anchor is None:
+            anchor = -1
+            for index in range(self.list.count()):
+                entry = self._entry(self.list.item(index))
+                if entry is not None and entry.get("state") == "played":
+                    anchor = index
+        tail_indexes = [
+            i for i in range(anchor + 1, self.list.count())
+            if (self._entry(self.list.item(i)) or {}).get("state") in ("staged", "upcoming")
+        ]
+        if len(tail_indexes) < 2:
+            return 0
+        items = [self.list.item(i) for i in tail_indexes]
+        for i in sorted(tail_indexes, reverse=True):
+            self.list.takeItem(i)
+        random.Random(seed).shuffle(items)
+        insert_at = anchor + 1
+        # Reinsert preserving positions of any played rows in the tail:
+        # anchor+1 onward is rebuilt as played rows first (original order),
+        # then the shuffled upcoming rows.
+        played_after = []
+        pos = anchor + 1
+        while pos < self.list.count():
+            entry = self._entry(self.list.item(pos))
+            if entry is not None and entry.get("state") == "played":
+                played_after.append(self.list.takeItem(pos))
+            else:
+                break
+        for item in played_after:
+            self.list.insertItem(insert_at, item)
+            insert_at += 1
+        for item in items:
+            self.list.insertItem(insert_at, item)
+            insert_at += 1
+        self._after_reorder()
+        return len(items)
+
+    def _show_context_menu(self, pos) -> None:
+        index = self.list.indexAt(pos)
+        row = index.row() if index.isValid() else self._selected_row()
+        if row < 0:
+            return
+        self.list.setCurrentRow(row)
+        item = self.list.item(row)
+        entry = self._entry(item) or {}
+        menu = QMenu(self)
+        play_next = menu.addAction("Play next")
+        play_next.setEnabled(False)
+        play_next.setToolTip(
+            "Amazon's page player owns its queue — staged tracks play only "
+            "when started in the page (double-click a playlist)."
+        )
+        menu.addAction("Move up", lambda: self.move_selected(-1))
+        menu.addAction("Move down", lambda: self.move_selected(1))
+        menu.addSeparator()
+        menu.addAction("Remove", lambda: self.remove_selected())
+
+        def copy_info() -> None:
+            title = str(entry.get("title") or item.text())
+            artist = str(entry.get("artist") or "")
+            text = f"{title} — {artist}".strip(" —") if artist else title
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(text)
+
+        menu.addAction("Copy track information", copy_info)
+        menu.addSeparator()
+        menu.addAction("Clear upcoming", lambda: self.clear_upcoming())
+        menu.addAction("Shuffle upcoming", lambda: self.shuffle_upcoming())
+        menu.exec(self.list.viewport().mapToGlobal(pos))
 
     def set_upcoming(self, songs: list[str]) -> None:
         """Replace the contents with the page's *real* up-next queue.

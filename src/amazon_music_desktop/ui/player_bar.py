@@ -48,6 +48,7 @@ _GLYPH_TO_ICON = {
     "🔁": "repeat",
     "🔊": "volume",
     "🔇": "mute",
+    "☰": "queue",
 }
 
 
@@ -294,6 +295,11 @@ class TransportButton(QAbstractButton):
                 p.setPen(QPen(color, 1.5 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 p.drawArc(QRectF(cx - 0.5 * u, cy - 3.4 * u, 4.6 * u, 6.8 * u), -55 * 16, 110 * 16)
                 p.drawArc(QRectF(cx + 0.6 * u, cy - 5.4 * u, 7.4 * u, 10.8 * u), -55 * 16, 110 * 16)
+            elif kind == "queue":
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(color, 1.8 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for dy in (-3.4 * u, 0.0, 3.4 * u):
+                    p.drawLine(QPointF(cx - 5.2 * u, cy + dy), QPointF(cx + 5.2 * u, cy + dy))
             else:
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.setPen(QPen(color, 1.7 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -458,6 +464,7 @@ class PlayerBar(QFrame):
     volume_changed = Signal(int)
     muted_changed = Signal(bool)
     seek_requested = Signal(float)
+    queue_toggle_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -511,10 +518,48 @@ class PlayerBar(QFrame):
         for btn in (self.shuffle_btn, self.prev_btn, self.play_btn, self.next_btn, self.repeat_btn):
             transport.addWidget(btn)
 
+        # Left section: artwork placeholder (initials — the page probe
+        # exposes no artwork URL we may rely on), title, playback state.
+        self.artwork_label = QLabel("—")
+        self.artwork_label.setObjectName("artworkPlaceholder")
+        self.artwork_label.setFixedSize(48, 48)
+        self.artwork_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.artwork_label.setStyleSheet(
+            "background: #2e2847; color: #c4b5fd; border-radius: 8px; font-size: 16px; font-weight: bold;"
+        )
+        self.artwork_label.setAccessibleName("Album artwork (initials shown; artwork not exposed by the page)")
+        left_text = QVBoxLayout()
+        left_text.setSpacing(1)
         self.track_label = QLabel("Amazon Music")
         self.track_label.setObjectName("trackTitle")
-        controls.addWidget(self.track_label, 1)
+        self.track_label.setAccessibleName("Current track")
+        left_text.addWidget(self.track_label)
+        self.state_label = QLabel("")
+        self.state_label.setObjectName("playbackState")
+        self.state_label.setStyleSheet("color: #b8aee6; font-size: 11px;")
+        self.state_label.setAccessibleName("Playback state")
+        left_text.addWidget(self.state_label)
+        left_box = QHBoxLayout()
+        left_box.setSpacing(10)
+        left_box.addWidget(self.artwork_label)
+        left_box.addLayout(left_text, 1)
+        controls.addLayout(left_box, 1)
         controls.addLayout(transport)
+
+        # Accessible names for every transport control (spec 8).
+        for btn, name in (
+            (self.shuffle_btn, "Shuffle"),
+            (self.prev_btn, "Previous track"),
+            (self.play_btn, "Play or pause"),
+            (self.next_btn, "Next track"),
+            (self.repeat_btn, "Repeat"),
+        ):
+            btn.setAccessibleName(name)
+
+        self.queue_btn = TransportButton("☰", "Toggle queue (Ctrl+Shift+Q)", toggle=True)
+        self.queue_btn.setAccessibleName("Toggle queue panel")
+        self.queue_btn.clicked.connect(lambda _checked=False: self.queue_toggle_requested.emit())
+        controls.addWidget(self.queue_btn)
 
         self.volume_btn = TransportButton("🔊", "Mute", toggle=True)
         self.vol_slider = ThemedSlider()
@@ -618,6 +663,8 @@ class PlayerBar(QFrame):
         label = f"{title} — {artist}" if title and artist else (title or "Amazon Music")
         self.track_label.setText(label)
         self.track_label.setToolTip(label)
+        words = [w for w in (title or "").replace("-", " ").split() if w]
+        self.artwork_label.setText("".join(w[0].upper() for w in words[:2]) or "—")
         self.play_btn.set_playing(playing)
         self.play_btn.set_glyph("⏸" if playing else "▶")
 
@@ -648,6 +695,21 @@ class PlayerBar(QFrame):
             self.vol_slider.blockSignals(False)
             self._vol_sent = self.vol_slider.value()
             self.set_muted(bool(state.get("muted", self.volume_btn.isChecked())))
+
+    def set_playback_state(self, text: str) -> None:
+        """Show the normalized playback state as text (never colour alone)."""
+        self.state_label.setText(text or "")
+
+    def set_queue_open(self, open_: bool) -> None:
+        self.queue_btn.blockSignals(True)
+        self.queue_btn.setChecked(bool(open_))
+        self.queue_btn.blockSignals(False)
+
+    def adjust_volume(self, delta: int) -> int:
+        """Keyboard volume step (Ctrl+Up/Down); returns the new percent."""
+        value = max(0, min(100, self.vol_slider.value() + int(delta)))
+        self.vol_slider.setValue(value)
+        return value
 
     def _on_seek_requested(self, fraction: float) -> None:
         """Anchor the time bar at the seek target immediately, then forward."""

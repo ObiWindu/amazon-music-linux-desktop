@@ -52,6 +52,7 @@ class AppConfig:
     developer_diagnostics: bool = False
     download_dir: str | None = None
     last_url: str | None = None
+    queue_visible: bool = True
 
     @staticmethod
     def _coerce_int(value: Any, default: int, lo: int, hi: int) -> int:
@@ -93,7 +94,7 @@ class AppConfig:
         self.window_height = self._coerce_int(self.window_height, 800, 480, 16384)
         self.window_x = self._coerce_optional_int(self.window_x)
         self.window_y = self._coerce_optional_int(self.window_y)
-        for flag in ("tray_enabled", "minimize_to_tray", "media_keys_enabled", "developer_diagnostics"):
+        for flag in ("tray_enabled", "minimize_to_tray", "media_keys_enabled", "developer_diagnostics", "queue_visible"):
             if not isinstance(getattr(self, flag), bool):
                 setattr(self, flag, bool(getattr(self, flag)))
         if self.download_dir:

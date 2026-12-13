@@ -8,7 +8,9 @@ A native desktop application for Amazon Music on Linux, built with Python 3, PyS
 - Persistent browser profile (login survives restarts) stored under `~/.local/share/amazon-music-desktop`.
 - Regional homepage selection (France, US, UK, Germany) with persisted preference.
 - Amazon Music-like shell: left sidebar (Home, Search, Library, Playlists, Favorites), embedded settings page, bottom player/status bar.
-- Purple theme throughout: the native player bar (vector transport icons, seek/time bar, volume) and the sidebar chrome are drawn in one purple palette (`#7c6af7` accent family) — no colorful emoji.
+- Aurora UI revamp (0.2.0): central design system (`ui/design_system.py` — colour tokens, spacing/type scales, dark/light theme manager), sectioned collapsible sidebar, header search affordance, responsive layout (queue auto-hides below 1150 px, sidebar becomes icon-only below 820 px), categorized Settings, and a visual playback-pipeline + 9-stage DRM ladder in Diagnostics. See `docs/AURORA_UI_REVAMP_AUDIT.md` for the audit behind it and `docs/screenshots/` for captures of the running app (offscreen Qt captures; the embedded web area is blank there because the live Amazon page does not render in the headless capture environment — no placeholder Amazon content is shown).
+- Purple theme throughout: the native player bar (vector transport icons, seek/time bar, volume) and the sidebar chrome are drawn in one purple palette (`#7c6af7` accent family) — no colorful emoji. The player bar now also shows the normalized playback state as text (Playing / Confirming playback… / Buffering… / Stalled / Playback failed) and a queue toggle.
+- Queue operations: drag-to-reorder rows, context menu (move up/down, remove, copy track info, clear upcoming, shuffle upcoming; "Play next" is shown disabled with an explanation because Amazon's page player owns its queue), Delete-key removal, and a pure-Python `player/queue_manager.py` model (stable occurrence IDs, duplicates preserved, playlist positions kept) mirrored by the panel.
 - Playlists in the sidebar: the **Playlists** button fetches your Amazon Music playlists and lists them below the button. Single-click a playlist to stage its songs as a preview in the queue panel; double-click to clear the panel, stage the playlist and start playing it through the Amazon page (the page then plays its own queue in order). The Amazon page player is the playback authority — the panel mirrors it and does not itself enqueue tracks with the page.
 - Player queue: mirrors actual playback — the page's own up-next scrape when the page exposes it, plus each song as the page actually starts playing it (staged preview rows are consumed in order when the page plays them, duplicates included). The panel never overwrites staged rows with the scrape.
 - Widevine DRM diagnostics and automatic user-level CDM directory setup.
@@ -135,11 +137,18 @@ Or use the helper:
 
 | Shortcut | Action |
 |---|---|
+| Space | Play/Pause (ignored while typing or when a button has focus) |
+| Ctrl+F | Search (navigates to Search and focuses its input, best effort) |
 | Ctrl+R | Reload |
 | Alt+Left | Back |
 | Alt+Right | Forward |
 | Ctrl+H | Home |
 | Ctrl+, | Settings |
+| Ctrl+Shift+Q | Toggle queue panel |
+| Ctrl+B | Collapse/expand sidebar |
+| Ctrl+Right / Ctrl+Left | Next / Previous track |
+| Ctrl+Up / Ctrl+Down | Volume up / down |
+| Escape | Leave settings / hide an auto-shown narrow queue / clear focus |
 | Ctrl+Q | Quit |
 
 ## Data locations

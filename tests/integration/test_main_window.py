@@ -354,6 +354,70 @@ def test_clear_site_data_failure_keeps_app_running(window, monkeypatch):
     assert "NOT cleared" in window.status_label.text()
 
 
+def test_sidebar_sections_and_branding(window):
+    labels = [w.text() for w in window._sidebar_section_labels]
+    assert labels == ["DISCOVER", "YOUR MUSIC"]
+    assert window.sidebar_title.text() == "Aurora Music"
+    assert window.header_search_btn is not None
+    assert window.btn_sidebar_toggle is not None
+
+
+def test_queue_toggle_syncs_sidebar_player_and_config(window):
+    window.show()
+    window.queue_panel.setVisible(False)
+    window.toggle_queue()
+    assert window.queue_panel.isVisible() is True
+    assert window.btn_queue.isChecked() is True
+    assert window.player_bar.queue_btn.isChecked() is True
+    assert window.config_service.config.queue_visible is True
+    window.toggle_queue()
+    assert window.queue_panel.isVisible() is False
+    assert window.btn_queue.isChecked() is False
+    assert window.player_bar.queue_btn.isChecked() is False
+
+
+def test_responsive_collapses_sidebar_and_hides_queue_at_narrow_width(window):
+    window.show()
+    window.resize(1400, 850)
+    window.queue_panel.setVisible(True)
+    window._apply_responsive(1000)
+    assert window.queue_panel.isVisible() is False  # auto-hidden below 1150
+    window._apply_responsive(1400)
+    assert window.queue_panel.isVisible() is True  # preference restored
+    window._apply_responsive(700)
+    assert window.sidebar_frame.width() == 64  # icon-only below 820
+    assert window.btn_home.text() == ""
+    window._apply_responsive(1400)
+    assert window.sidebar_frame.width() == 180
+    assert window.btn_home.text() == "Home"
+
+
+def test_toggle_sidebar_collapses_and_expands(window):
+    window._apply_responsive(1400)
+    window.toggle_sidebar()
+    assert window.sidebar_frame.width() == 64
+    window.toggle_sidebar()
+    assert window.sidebar_frame.width() == 180
+
+
+def test_spec_shortcuts_registered(window):
+    from PySide6.QtGui import QShortcut
+
+    seqs = {str(sc.key().toString()) for sc in window.findChildren(QShortcut)}
+    for expected in ("Ctrl+F", "Ctrl+Shift+Q", "Ctrl+Right", "Ctrl+Left", "Ctrl+Up", "Ctrl+Down", "Space", "Esc", "Ctrl+B"):
+        assert expected in seqs, f"missing shortcut {expected}: {sorted(seqs)}"
+
+
+def test_settings_categories_through_main_window(window):
+    window.show_settings()
+    assert window.stack.currentWidget() is window.settings_page
+    assert window.settings_page.category_list.count() == 6
+    window.settings_page.category_list.setCurrentRow(0)  # Appearance
+    window.settings_page.theme_combo.setCurrentText("light")
+    window.apply_settings()
+    assert window.config_service.config.theme == "light"
+
+
 def test_single_click_playlist_is_staged_preview_not_playback(window, monkeypatch):
     window._set_playlists([{"name": "Mix", "href": "https://music.amazon.fr/my/playlists/ABC"}])
     item = window.playlist_list.item(0)

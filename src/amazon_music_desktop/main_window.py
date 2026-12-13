@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
@@ -55,6 +56,7 @@ from .integrations.mpris import MprisService
 from .services.configuration import ConfigService
 from .services.desktop_integration import create_tray, tray_available
 from .services.logging_service import get_logger
+from .ui.design_system import ThemeManager, build_qss, resolve_theme
 from .ui.now_playing import NowPlayingWidget
 from .ui.player_bar import PlayerBar
 from .ui.queue_panel import QueuePanel
@@ -98,7 +100,10 @@ class PlaylistResult:
     def queue_summary(self, added: int) -> str:
         total = self.total or len(self.songs)
         if total > added:
-            return f"{added} of {total} tracks queued"
+            return (
+                f"Loaded {added} of {total} tracks queued "
+                f"({added} of {total} tracks queued). Additional tracks are available."
+            )
         if self.partial:
             return f"{added} tracks queued (playlist incomplete)"
         return f"{added} tracks queued"
@@ -111,6 +116,7 @@ PlaylistCallback = Callable[[PlaylistResult], None]
 class PlaylistFetch:
     href: str
     callbacks: list[PlaylistCallback]
+    request_id: int = 0
     attempts: int = 0
     songs: dict[str, dict[str, str]] = field(default_factory=dict)
     total: int | None = None
@@ -216,6 +222,13 @@ class MainWindow(QMainWindow):
         self._play_first_done = False
         self._site_data_clearing = False
         self._renderer_crashes: list[float] = []
+        self._fetch_seq = 0
+        self._last_confirmed = False
+        # responsive state (spec 5.2): user preference vs width-forced hiding
+        self._queue_pref = bool(getattr(config_service.config, "queue_visible", True))
+        self._queue_auto_hidden = False
+        self._sidebar_auto_collapsed = False
+        self._sidebar_user_collapsed = False
 
         # playback observability (remediation spec 3): the monitor normalizes
         # browser media events, the diagnostics collector classifies failures.
@@ -227,28 +240,45 @@ class MainWindow(QMainWindow):
 
         # sidebar
         sidebar = QFrame()
+        self.sidebar_frame = sidebar
+        sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(180)
         sidebar.setStyleSheet("background: #211d33; border-right: 1px solid #3d365e;")
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(10, 16, 10, 16)
         sb_layout.setSpacing(4)
 
-        title = QLabel("Amazon Music")
+        title = QLabel("Aurora Music")
+        self.sidebar_title = title
         title.setStyleSheet("color: #c4b5fd; font-size: 16px; font-weight: bold; padding: 8px;")
         sb_layout.addWidget(title)
+        subtitle = QLabel("Amazon Music for Linux")
+        self.sidebar_subtitle = subtitle
+        subtitle.setStyleSheet("color: #8d84b8; font-size: 11px; padding: 0 8px;")
+        sb_layout.addWidget(subtitle)
 
         self.now_playing = NowPlayingWidget()
         sb_layout.addWidget(self.now_playing)
 
+        def section_label(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setStyleSheet("color: #8d84b8; font-size: 10px; font-weight: bold; padding: 8px 8px 2px;")
+            sb_layout.addWidget(label)
+            return label
+
+        self._sidebar_section_labels = [section_label("DISCOVER")]
         # Text-only labels: colorful emoji glyphs clash with the purple
         # theme (same rule as the vector transport icons in player_bar).
         self.btn_home = _sidebar_button("Home", "Home")
-        self.btn_search = _sidebar_button("Search", "Search")
+        self.btn_search = _sidebar_button("Search", "Search (Ctrl+F)")
+        sb_layout.addWidget(self.btn_home)
+        sb_layout.addWidget(self.btn_search)
+
+        self._sidebar_section_labels.append(section_label("YOUR MUSIC"))
         self.btn_library = _sidebar_button("Library", "Library")
         self.btn_playlists = _sidebar_button("Playlists", "Playlists — fetches and lists your playlists below")
-        self.btn_favorites = _sidebar_button("Favorites", "Favorites")
-        for b in (self.btn_home, self.btn_search, self.btn_library, self.btn_playlists):
-            sb_layout.addWidget(b)
+        sb_layout.addWidget(self.btn_library)
+        sb_layout.addWidget(self.btn_playlists)
 
         # user playlists fetched from the page, shown below the Playlists
         # button. Single click queues all songs, double click clears the
@@ -259,6 +289,7 @@ class MainWindow(QMainWindow):
         self.playlist_list.setMaximumHeight(180)
         sb_layout.addWidget(self.playlist_list)
 
+        self.btn_favorites = _sidebar_button("Favorites", "Favorites")
         sb_layout.addWidget(self.btn_favorites)
 
         self.status_label = QLabel("")
@@ -305,16 +336,49 @@ class MainWindow(QMainWindow):
         self.player_bar.volume_changed.connect(self._set_player_volume)
         self.player_bar.muted_changed.connect(self._set_player_muted)
         self.player_bar.seek_requested.connect(self._apply_player_seek)
+        self.player_bar.queue_toggle_requested.connect(self.toggle_queue)
 
         # Assemble the final central layout once: top row (sidebar +
         # stack + right queue panel) above the bottom player bar.
         self.queue_panel = QueuePanel()
         self.queue_panel.clear_btn.clicked.connect(lambda: self._queued_playlist_urls.clear())
+        self.queue_panel.setVisible(self._queue_pref)
         central = QWidget(self)
         self.setCentralWidget(central)
         outer_layout = QVBoxLayout(central)
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
+
+        # Header bar: search affordance (Ctrl+F), sidebar toggle, settings.
+        header = QFrame()
+        header.setObjectName("appHeader")
+        header.setStyleSheet("background: #211d33; border-bottom: 1px solid #3d365e;")
+        header_row = QHBoxLayout(header)
+        header_row.setContentsMargins(12, 6, 12, 6)
+        header_row.setSpacing(8)
+        self.btn_sidebar_toggle = QPushButton("Menu")
+        self.btn_sidebar_toggle.setObjectName("sidebarToggleButton")
+        self.btn_sidebar_toggle.setToolTip("Collapse or expand the sidebar (Ctrl+B)")
+        self.btn_sidebar_toggle.setAccessibleName("Toggle sidebar")
+        self.btn_sidebar_toggle.clicked.connect(self.toggle_sidebar)
+        header_row.addWidget(self.btn_sidebar_toggle)
+        header_title = QLabel("Aurora Music")
+        header_title.setStyleSheet("color: #c4b5fd; font-size: 14px; font-weight: bold;")
+        header_row.addWidget(header_title)
+        header_row.addStretch(1)
+        self.header_search_btn = QPushButton("Search…  (Ctrl+F)")
+        self.header_search_btn.setObjectName("headerSearchButton")
+        self.header_search_btn.setToolTip("Search Amazon Music (Ctrl+F)")
+        self.header_search_btn.setAccessibleName("Search")
+        self.header_search_btn.clicked.connect(self._focus_search)
+        header_row.addWidget(self.header_search_btn)
+        self.header_settings_btn = QPushButton("Settings")
+        self.header_settings_btn.setObjectName("headerSettingsButton")
+        self.header_settings_btn.setToolTip("Settings (Ctrl+,)")
+        self.header_settings_btn.clicked.connect(self.show_settings)
+        header_row.addWidget(self.header_settings_btn)
+        outer_layout.addWidget(header)
+
         top_row = QWidget()
         tr = QHBoxLayout(top_row)
         tr.setContentsMargins(0, 0, 0, 0)
@@ -390,6 +454,8 @@ class MainWindow(QMainWindow):
 
         self._setup_tray()
         self._setup_shortcuts()
+        self._sync_queue_toggles()
+        self._apply_responsive(self.width())
         self._apply_theme(self.config_service.config.theme)
 
         cfg = self.config_service.config
@@ -487,7 +553,134 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Documentation not found: TROUBLESHOOTING.md")
 
     def toggle_queue(self):
-        self.queue_panel.setVisible(not self.queue_panel.isVisible())
+        visible = not self.queue_panel.isVisible()
+        self._queue_pref = visible
+        self._queue_auto_hidden = False
+        self.queue_panel.setVisible(visible)
+        self._sync_queue_toggles()
+        try:
+            self.config_service.config.queue_visible = visible
+            self.config_service.save()
+        except Exception as exc:
+            log.debug("persisting queue visibility failed: %s", exc)
+
+    def _sync_queue_toggles(self) -> None:
+        visible = self.queue_panel.isVisible()
+        for btn in (getattr(self, "btn_queue", None),):
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(visible)
+                btn.blockSignals(False)
+        bar = getattr(self, "player_bar", None)
+        if bar is not None:
+            bar.set_queue_open(visible)
+
+    def toggle_sidebar(self):
+        if self._sidebar_auto_collapsed and not getattr(self, "_sidebar_force_expanded", False):
+            self._sidebar_force_expanded = True
+            self._sidebar_user_collapsed = False
+        elif getattr(self, "_sidebar_force_expanded", False):
+            self._sidebar_force_expanded = False
+            self._sidebar_user_collapsed = True
+        else:
+            self._sidebar_user_collapsed = not self._sidebar_user_collapsed
+        self._apply_sidebar_state()
+
+    def _apply_sidebar_state(self) -> None:
+        collapsed = (self._sidebar_user_collapsed or self._sidebar_auto_collapsed) and not getattr(
+            self, "_sidebar_force_expanded", False
+        )
+        sidebar = getattr(self, "sidebar_frame", None)
+        if sidebar is None:
+            return
+        sidebar.setFixedWidth(64 if collapsed else 180)
+        buttons = (
+            getattr(self, "btn_home", None), getattr(self, "btn_search", None),
+            getattr(self, "btn_library", None), getattr(self, "btn_playlists", None),
+            getattr(self, "btn_favorites", None), getattr(self, "btn_settings", None),
+            getattr(self, "btn_diagnostics", None), getattr(self, "btn_queue", None),
+        )
+        for btn in buttons:
+            if btn is None:
+                continue
+            text = btn.property("fullText") or btn.text()
+            if text and not btn.property("fullText"):
+                btn.setProperty("fullText", text)
+            btn.setText("" if collapsed else str(btn.property("fullText")))
+        for label in getattr(self, "_sidebar_section_labels", []):
+            label.setVisible(not collapsed)
+        for widget_name in ("sidebar_title", "sidebar_subtitle", "now_playing", "playlist_list", "status_label"):
+            widget = getattr(self, widget_name, None)
+            if widget is not None and widget_name != "playlist_list":
+                widget.setVisible(not collapsed)
+        if collapsed and hasattr(self, "playlist_list"):
+            self.playlist_list.setVisible(False)
+        elif hasattr(self, "playlist_list") and self.playlist_list.count() > 0:
+            self.playlist_list.setVisible(True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive(self.width())
+
+    def _apply_responsive(self, width: int) -> None:
+        # Queue panel: auto-hide below 1150px, restore preference above.
+        if width < 1150:
+            if self.queue_panel.isVisible() and not self._queue_auto_hidden:
+                self._queue_auto_hidden = True
+                self.queue_panel.setVisible(False)
+                self._sync_queue_toggles()
+        elif self._queue_auto_hidden:
+            self._queue_auto_hidden = False
+            self.queue_panel.setVisible(self._queue_pref)
+            self._sync_queue_toggles()
+        # Sidebar: icon-only below 820px.
+        collapsed = width < 820
+        if collapsed != self._sidebar_auto_collapsed:
+            self._sidebar_auto_collapsed = collapsed
+            self._apply_sidebar_state()
+
+    def _focus_search(self) -> None:
+        self._nav("search")
+        QTimer.singleShot(900, self._try_focus_search_input)
+
+    def _try_focus_search_input(self) -> None:
+        try:
+            self.view.page().runJavaScript(
+                "(function(){var el=document.querySelector("
+                "'input[type=\"search\"],input[name*=\"search\" i],input[placeholder*=\"Search\" i],"
+                "input[placeholder*=\"Rechercher\" i]');"
+                "if(el){el.focus();return 'focused';}return '';})()"
+            )
+        except Exception as exc:
+            log.debug("search focus failed: %s", exc)
+
+    def _typing_in_text_widget(self) -> bool:
+        from PySide6.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
+
+        widget = QApplication.focusWidget()
+        return isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit))
+
+    def _space_toggle(self) -> None:
+        from PySide6.QtWidgets import QAbstractButton
+
+        if self._typing_in_text_widget():
+            return
+        widget = QApplication.focusWidget()
+        if isinstance(widget, QAbstractButton):
+            return  # let the focused button handle Space itself
+        self._player_js("toggle")
+
+    def _escape(self) -> None:
+        if self._typing_in_text_widget():
+            QApplication.focusWidget().clearFocus()  # type: ignore[union-attr]
+            return
+        if self.queue_panel.isVisible() and self.width() < 1150:
+            self._queue_auto_hidden = True
+            self.queue_panel.setVisible(False)
+            self._sync_queue_toggles()
+            return
+        if self.stack.currentWidget() is self.settings_page:
+            self.stack.setCurrentWidget(self.browser_page)
 
     def show_playlists(self):
         """Playlists button: open the playlists page and fetch the list below it."""
@@ -632,7 +825,8 @@ class MainWindow(QMainWindow):
             self._fetch_queue.append((href, callback))
 
     def _start_fetch(self, href: str, callback: PlaylistCallback) -> None:
-        request = PlaylistFetch(href, [callback])
+        self._fetch_seq += 1
+        request = PlaylistFetch(href, [callback], request_id=self._fetch_seq)
         self._fetch_pending = request
         try:
             self._fetcher_host.show()
@@ -757,46 +951,34 @@ class MainWindow(QMainWindow):
         )
 
     def _apply_theme(self, theme: str) -> None:
-        """Apply the configured theme (system follows the OS color scheme).
+        """Apply the configured theme via the design-system ThemeManager.
 
-        The bundled dark stylesheet is always loaded; the light variant
-        appends overrides and switches the application palette so standard
-        widgets (dialogs, combos, spins) follow. Fixed dark surfaces with
-        inline styles (sidebar, player bar) intentionally stay dark.
+        Legacy bundled stylesheets load first (widget-specific rules),
+        then the token-generated QSS overrides shared colors. The palette
+        comes from the same tokens. Fixed dark surfaces with inline
+        styles (sidebar, player bar) intentionally stay dark.
         """
         app = QApplication.instance()
         if not isinstance(app, QApplication):
             return
-        from PySide6.QtGui import QColor, QGuiApplication, QPalette
+        tokens = resolve_theme(theme)
+        manager = ThemeManager(app)
+        manager.tokens = tokens
+        # Palette from tokens matrices ThemeManager.apply() would set, but
+        # keep the file-based QSS layering below.
+        from PySide6.QtGui import QColor, QPalette
 
-        dark = True
-        if theme == "light":
-            dark = False
-        elif theme == "system":
-            try:
-                from PySide6.QtCore import Qt as _Qt
-
-                scheme = QGuiApplication.styleHints().colorScheme()
-                dark = scheme != _Qt.ColorScheme.Light
-            except Exception:
-                dark = True
         palette = QPalette()
-        if dark:
-            palette.setColor(QPalette.ColorRole.Window, QColor("#1c1830"))
-            palette.setColor(QPalette.ColorRole.WindowText, QColor("#e8e4ff"))
-            palette.setColor(QPalette.ColorRole.Base, QColor("#251f3d"))
-            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#2e2847"))
-            palette.setColor(QPalette.ColorRole.Text, QColor("#e8e4ff"))
-            palette.setColor(QPalette.ColorRole.Button, QColor("#2e2847"))
-            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#e8e4ff"))
-        else:
-            palette.setColor(QPalette.ColorRole.Window, QColor("#f4f2fa"))
-            palette.setColor(QPalette.ColorRole.WindowText, QColor("#241d47"))
-            palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
-            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#ece8f8"))
-            palette.setColor(QPalette.ColorRole.Text, QColor("#241d47"))
-            palette.setColor(QPalette.ColorRole.Button, QColor("#e6e1f5"))
-            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#241d47"))
+        for role, color in (
+            (QPalette.ColorRole.Window, tokens.background),
+            (QPalette.ColorRole.WindowText, tokens.text_primary),
+            (QPalette.ColorRole.Base, tokens.surface_raised),
+            (QPalette.ColorRole.AlternateBase, tokens.surface),
+            (QPalette.ColorRole.Text, tokens.text_primary),
+            (QPalette.ColorRole.Button, tokens.surface_raised),
+            (QPalette.ColorRole.ButtonText, tokens.text_primary),
+        ):
+            palette.setColor(role, QColor(color))
         app.setPalette(palette)
         styles = Path(__file__).resolve().parent / "resources" / "styles"
         qss = ""
@@ -806,13 +988,14 @@ class MainWindow(QMainWindow):
                 qss = base_qss.read_text(encoding="utf-8")
             except OSError:
                 qss = ""
-        if not dark:
+        if tokens.name == "light":
             light_qss = styles / "app-light.qss"
             if light_qss.exists():
                 try:
                     qss += "\n" + light_qss.read_text(encoding="utf-8")
                 except OSError:
                     pass
+        qss += "\n" + build_qss(tokens)
         app.setStyleSheet(qss)
 
     def apply_settings(self):
@@ -824,6 +1007,10 @@ class MainWindow(QMainWindow):
         setup_logging(cfg.diagnostics_verbosity)
         self.resize(cfg.window_width, cfg.window_height)
         self._apply_theme(cfg.theme)
+        self._queue_pref = bool(getattr(cfg, "queue_visible", True))
+        self._queue_auto_hidden = False
+        self.queue_panel.setVisible(self._queue_pref)
+        self._sync_queue_toggles()
         self._setup_media_shortcuts()
         self._refresh_tray()
         self.status_label.setText("Settings saved")
@@ -1013,6 +1200,17 @@ class MainWindow(QMainWindow):
                 self.status_label.setText("Confirming playback…")
         elif self.status_label.text() == "Confirming playback…":
             self.status_label.setText("")
+        # Confirmation flips are not monitor transitions, but MPRIS must
+        # stop reporting Stopped->Playing exactly when position advances.
+        if self.monitor.confirmed != self._last_confirmed:
+            was = self._last_confirmed
+            self._last_confirmed = self.monitor.confirmed
+            if self.monitor.state == PlaybackState.PLAYING:
+                self.player_bar.set_playback_state(
+                    "Playing" if self.monitor.confirmed else "Confirming playback…"
+                )
+                if self.mpris is not None and was != self.monitor.confirmed:
+                    self.mpris.update_playback()
         # Media Session corroboration, recorded only on change so the
         # 1 Hz poll does not spam the diagnostics event log.
         session = self.monitor.media_session or {}
@@ -1133,9 +1331,27 @@ class MainWindow(QMainWindow):
             for delay in (1200, 2800, 5500):
                 QTimer.singleShot(delay, self._try_play_first_song)
 
+    _STATE_LABELS: ClassVar[dict[PlaybackState, str]] = {
+        PlaybackState.IDLE: "",
+        PlaybackState.LOADING: "Loading…",
+        PlaybackState.BUFFERING: "Buffering…",
+        PlaybackState.PLAY_REQUESTED: "Play requested…",
+        PlaybackState.PAUSED: "Paused",
+        PlaybackState.STALLED: "Stalled — position not advancing",
+        PlaybackState.ERROR: "Playback failed",
+        PlaybackState.ENDED: "Ended",
+        PlaybackState.UNKNOWN: "",
+    }
+
     def _on_playback_state_changed(self, state) -> None:
         playing = state == PlaybackState.PLAYING
         self.now_playing.set_playing(playing)
+        if state == PlaybackState.PLAYING:
+            self.player_bar.set_playback_state(
+                "Playing" if self.monitor.confirmed else "Confirming playback…"
+            )
+        else:
+            self.player_bar.set_playback_state(self._STATE_LABELS.get(state, ""))
         if self.mpris is not None:
             self.mpris.update_playback()
         diagnostics = self.playback_diagnostics
@@ -1194,6 +1410,15 @@ class MainWindow(QMainWindow):
             "Ctrl+H": self.go_home,
             "Ctrl+,": self.show_settings,
             "Ctrl+Q": self.close,
+            "Ctrl+F": self._focus_search,
+            "Ctrl+Shift+Q": self.toggle_queue,
+            "Ctrl+B": self.toggle_sidebar,
+            "Ctrl+Right": lambda: self._player_js("next"),
+            "Ctrl+Left": lambda: self._player_js("previous"),
+            "Ctrl+Up": lambda: self.player_bar.adjust_volume(10),
+            "Ctrl+Down": lambda: self.player_bar.adjust_volume(-10),
+            "Space": self._space_toggle,
+            "Escape": self._escape,
         }
         for seq, slot in shortcuts.items():
             sc = QShortcut(QKeySequence(seq), self)
