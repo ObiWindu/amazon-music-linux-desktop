@@ -20,11 +20,18 @@ class PlaybackState(str, Enum):
     IDLE = "IDLE"
     LOADING = "LOADING"
     BUFFERING = "BUFFERING"
+    # A 'play' request was observed but no 'playing'/position evidence yet.
+    # Kept distinct from BUFFERING (media data arriving) so the UI/MPRIS
+    # never present a mere request as playback in progress.
+    PLAY_REQUESTED = "PLAY_REQUESTED"
     PLAYING = "PLAYING"
     PAUSED = "PAUSED"
     STALLED = "STALLED"
     ERROR = "ERROR"
     ENDED = "ENDED"
+    # Reserved for evidence the instrumentation cannot classify; the
+    # current JS monitor never enters it (no evidence stays IDLE).
+    UNKNOWN = "UNKNOWN"
 
 
 # Backwards/alternative names used by callers and tests.
@@ -128,7 +135,7 @@ class PlaybackMonitor:
     Event authority model (what each event proves):
     - 'playing' is fired by the browser when rendering starts: it enters
       PLAYING immediately, but that is only the browser's claim.
-    - 'play' is only a request (user gesture or play() call): BUFFERING.
+    - 'play' is only a request (user gesture or play() call): PLAY_REQUESTED.
     - 'timeupdate' confirms progression only when currentTime advances; a
       frozen position (the 0:00 failure) never promotes toward PLAYING.
     - 'progress' means bytes are downloading/buffering and never promotes.
@@ -363,13 +370,18 @@ class PlaybackMonitor:
             if self._state not in (PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.ENDED):
                 self._state = PlaybackState.LOADING
         elif name == "canplay":
-            if self._state in (PlaybackState.LOADING, PlaybackState.BUFFERING, PlaybackState.IDLE):
+            if self._state in (
+                PlaybackState.LOADING,
+                PlaybackState.BUFFERING,
+                PlaybackState.IDLE,
+                PlaybackState.PLAY_REQUESTED,
+            ):
                 self._state = PlaybackState.BUFFERING
         elif name == "play":
             # A 'play' event only means playback was requested (e.g. the
             # user clicked Play or play() was called) — it is not evidence
-            # that audio is being produced. Report BUFFERING until 'playing'
-            # or position progression confirms actual output.
+            # that audio is being produced. Report PLAY_REQUESTED until
+            # 'playing' or position progression confirms actual output.
             if self._state in (
                 PlaybackState.IDLE,
                 PlaybackState.PAUSED,
@@ -377,8 +389,9 @@ class PlaybackMonitor:
                 PlaybackState.ERROR,
                 PlaybackState.STALLED,
                 PlaybackState.LOADING,
+                PlaybackState.UNKNOWN,
             ):
-                self._state = PlaybackState.BUFFERING
+                self._state = PlaybackState.PLAY_REQUESTED
         elif name == "playing":
             # The browser fires 'playing' when rendering actually starts:
             # this confirms playback has started.
@@ -409,6 +422,7 @@ class PlaybackMonitor:
                 PlaybackState.BUFFERING,
                 PlaybackState.LOADING,
                 PlaybackState.STALLED,
+                PlaybackState.PLAY_REQUESTED,
             ):
                 self._state = PlaybackState.PLAYING
         elif name == "progress":

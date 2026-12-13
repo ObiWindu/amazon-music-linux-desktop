@@ -41,6 +41,8 @@ _STOPPED_STATES = (
     PlaybackState.STALLED,
     PlaybackState.LOADING,
     PlaybackState.BUFFERING,
+    PlaybackState.PLAY_REQUESTED,
+    PlaybackState.UNKNOWN,
 )
 
 
@@ -54,19 +56,18 @@ def _dbus_type(name: str) -> type:
     return cast("type", name)
 
 
-def playback_status_for(state: PlaybackState) -> str:
+def playback_status_for(state: PlaybackState, confirmed: bool = True) -> str:
     """Map a normalized playback state onto an MPRIS PlaybackStatus.
 
-    MPRIS only defines Playing/Paused/Stopped, so there is no encoding for
-    "browser claims playing, position not yet confirmed": a page that fired
-    'playing' reports Playing, exactly as a desktop client would show any
-    player in that state. The confirmation distinction lives in the
-    diagnostics report and status line; a claim that never confirms
-    degrades to STALLED/ERROR here (→ Stopped) via the stall watchdog
-    and media-error classification.
+    MPRIS only defines Playing/Paused/Stopped. An unconfirmed PLAYING
+    claim (browser fired 'playing' but the position is not advancing —
+    e.g. frozen at 0:00) must not be reported as Playing: it maps to
+    Stopped until position evidence confirms real playback, matching
+    the monitor's confirmed flag. ``confirmed`` defaults to True so the
+    pure state→status mapping stays usable without a monitor.
     """
     if state == PlaybackState.PLAYING:
-        return "Playing"
+        return "Playing" if confirmed else "Stopped"
     if state == PlaybackState.PAUSED:
         return "Paused"
     return "Stopped"
@@ -208,7 +209,10 @@ class MprisPlayerAdaptor(QDBusAbstractAdaptor):
     # --- properties -------------------------------------------------------
 
     def _playback_status(self) -> str:
-        return playback_status_for(self._service.state)
+        monitor = getattr(self._service._window, "monitor", None)
+        # Legacy fakes without a confirmed flag keep pre-existing behaviour.
+        confirmed = getattr(monitor, "confirmed", True) if monitor is not None else True
+        return playback_status_for(self._service.state, confirmed=bool(confirmed))
 
     def _loop_status(self) -> str:
         return self._service.loop_status
@@ -525,11 +529,16 @@ class MprisService(QObject):
 
     # --- state updates from the Qt side -------------------------------------
 
+    def _status(self) -> str:
+        monitor = getattr(self._window, "monitor", None)
+        confirmed = getattr(monitor, "confirmed", True) if monitor is not None else True
+        return playback_status_for(self.state, confirmed=bool(confirmed))
+
     def advance_track(self) -> None:
         self._trackid += 1
         self.properties_changed(
             MPRIS_PLAYER_INTERFACE,
-            {"Metadata": self.metadata, "PlaybackStatus": playback_status_for(self.state)},
+            {"Metadata": self.metadata, "PlaybackStatus": self._status()},
         )
 
     def update_playback(self) -> None:
@@ -539,7 +548,7 @@ class MprisService(QObject):
         self.properties_changed(
             MPRIS_PLAYER_INTERFACE,
             {
-                "PlaybackStatus": playback_status_for(self.state),
+                "PlaybackStatus": self._status(),
                 "Metadata": self.metadata,
             },
         )

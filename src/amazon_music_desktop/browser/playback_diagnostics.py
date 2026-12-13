@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from ..services.logging_service import redact_text, sanitize_url
+from ..services.logging_service import redact_text, redact_value, sanitize_url
 
 # Pipeline stages from the remediation specification. Stages that public
 # browser APIs cannot observe stay UNKNOWN; media_request_initiated is
@@ -97,14 +97,8 @@ def looks_like_license_failure(message: str) -> bool:
 
 
 def _redact_value(value: Any) -> Any:
-    """Recursively redact strings inside dicts/lists/tuples."""
-    if isinstance(value, str):
-        return redact_text(value)
-    if isinstance(value, dict):
-        return {k: _redact_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value)(_redact_value(v) for v in value)
-    return value
+    """Recursively redact strings and sensitive-keyed values (shared impl)."""
+    return redact_value(value)
 
 
 @dataclass

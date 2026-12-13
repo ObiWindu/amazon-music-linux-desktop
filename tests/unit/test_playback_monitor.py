@@ -24,9 +24,9 @@ def test_loadstart_and_metadata_load():
 
 
 def test_play_and_playing_advance():
-    # 'play' alone is only a request (BUFFERING); 'playing' confirms output.
+    # 'play' alone is only a request (PLAY_REQUESTED); 'playing' confirms output.
     monitor = transitions(["play"])
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
     monitor.handle_event("playing")
     assert monitor.state == PlaybackState.PLAYING
 
@@ -34,7 +34,7 @@ def test_play_and_playing_advance():
 def test_play_alone_never_reports_playing():
     monitor = transitions(["play"])
     assert monitor.state != PlaybackState.PLAYING
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
 
 
 def test_canplay_from_loading_buffers():
@@ -84,7 +84,7 @@ def test_encrypted_from_idle_loads():
 
 def test_timeupdate_promotes_buffering_to_playing():
     # Only an *advancing* timeupdate promotes: frozen position is the 0:00
-    # failure mode and must stay BUFFERING.
+    # failure mode and must stay BUFFERING (the 'waiting' event buffered).
     monitor = transitions(["play", "waiting"])
     monitor.handle_event("timeupdate", timestamp=101.0, position=0.0, duration=200.0)
     assert monitor.state == PlaybackState.BUFFERING
@@ -165,7 +165,7 @@ def test_state_changed_callback_fires_on_transitions_only():
     monitor = PlaybackMonitor(on_state_changed=seen.append)
     for name in ("play", "playing", "timeupdate", "pause"):
         monitor.handle_event(name)
-    assert seen == [PlaybackState.BUFFERING, PlaybackState.PLAYING, PlaybackState.PAUSED]
+    assert seen == [PlaybackState.PLAY_REQUESTED, PlaybackState.PLAYING, PlaybackState.PAUSED]
 
 
 def test_update_from_browser_replays_events_once():
@@ -249,11 +249,11 @@ def test_instrumentation_scans_same_origin_iframes_safely():
 
 
 def test_buffering_promotes_on_advancing_timeupdate():
-    # Actual playback progression: a 'play' request alone stays BUFFERING
+    # Actual playback progression: a 'play' request alone stays PLAY_REQUESTED
     # until position evidence (timeupdate) confirms output.
     monitor = PlaybackMonitor()
     monitor.handle_event("play", timestamp=100.0)
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
     monitor.handle_event("timeupdate", timestamp=101.0, position=1.5, duration=200.0)
     assert monitor.state == PlaybackState.PLAYING
     assert monitor.position == pytest.approx(1.5)
@@ -281,11 +281,11 @@ def test_progress_never_promotes_to_playing():
     # 0:00 failure mode — never evidence that playback started.
     monitor = PlaybackMonitor()
     monitor.handle_event("play", timestamp=100.0)
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
     monitor.handle_event("progress", timestamp=101.0, position=5.0, duration=200.0)
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
     monitor.handle_event("progress", timestamp=102.0, position=40.0, duration=200.0)
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
 
 
 def test_timeupdate_frozen_position_does_not_promote():
@@ -293,9 +293,9 @@ def test_timeupdate_frozen_position_does_not_promote():
     monitor = PlaybackMonitor()
     monitor.handle_event("play", timestamp=100.0)
     monitor.handle_event("timeupdate", timestamp=101.0, position=0.0, duration=200.0)
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
     monitor.handle_event("timeupdate", timestamp=102.0, position=0.0, duration=200.0)
-    assert monitor.state == PlaybackState.BUFFERING
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
 
 
 def test_timeupdate_advancing_recovers_stalled():
@@ -352,6 +352,29 @@ def test_stall_detected_despite_repeated_frozen_timeupdates():
         assert monitor.state == PlaybackState.PLAYING
     assert monitor.detect_stalled(now=106.0) is True
     assert monitor.state == PlaybackState.STALLED
+
+
+def test_play_requested_state_exists_and_is_distinct_from_buffering():
+    assert PlaybackState.PLAY_REQUESTED.value == "PLAY_REQUESTED"
+    assert PlaybackState.UNKNOWN.value == "UNKNOWN"
+    monitor = PlaybackMonitor()
+    monitor.handle_event("play", timestamp=100.0)
+    assert monitor.state == PlaybackState.PLAY_REQUESTED
+    # advancing position evidence confirms real playback from here too
+    monitor.handle_event("timeupdate", timestamp=101.0, position=2.0, duration=200.0)
+    assert monitor.state == PlaybackState.PLAYING
+    assert monitor.confirmed is True
+
+
+def test_duration_change_alone_does_not_confirm_or_feed_watchdog():
+    monitor = PlaybackMonitor(stall_timeout=5.0)
+    monitor.handle_event("playing", timestamp=100.0, position=0.0, duration=0.0)
+    # metadata arriving (duration appears) is not progress evidence
+    monitor.handle_event("loadedmetadata", timestamp=101.0, position=0.0, duration=200.0)
+    assert monitor.state == PlaybackState.PLAYING
+    assert monitor.duration == 200.0
+    assert monitor.confirmed is False
+    assert monitor.detect_stalled(now=106.5) is True
 
 
 def test_progress_with_frozen_position_does_not_feed_watchdog():

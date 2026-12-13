@@ -86,11 +86,26 @@ def test_playback_status_mapping():
         PlaybackState.IDLE,
         PlaybackState.LOADING,
         PlaybackState.BUFFERING,
+        PlaybackState.PLAY_REQUESTED,
+        PlaybackState.UNKNOWN,
         PlaybackState.STALLED,
         PlaybackState.ERROR,
         PlaybackState.ENDED,
     ):
         assert playback_status_for(state) == "Stopped"
+
+
+def test_unconfirmed_playing_is_not_reported_as_playing(service):
+    # Browser claimed 'playing' at 0:00 with no advancing position:
+    # MPRIS must not crown it Playing (spec 4.5).
+    service._window.monitor.handle_event("playing", timestamp=100.0, position=0.0, duration=200.0)
+    assert service._window.monitor.confirmed is False
+    assert playback_status_for(PlaybackState.PLAYING, confirmed=False) == "Stopped"
+    assert service._player_adaptor.PlaybackStatus == "Stopped"
+    # once the position actually advances, Playing is reported
+    service._window.monitor.handle_event("timeupdate", timestamp=101.0, position=3.0, duration=200.0)
+    assert service._window.monitor.confirmed is True
+    assert service._player_adaptor.PlaybackStatus == "Playing"
 
 
 def test_metadata_includes_only_evidenced_fields(service):
@@ -240,7 +255,9 @@ def test_player_properties(window, service):
 
 def test_playback_status_property_follows_monitor(window, service):
     assert service._player_adaptor.PlaybackStatus == "Stopped"
-    window.monitor.handle_event("playing")
+    window.monitor.handle_event("playing")  # browser claim only, unconfirmed
+    assert service._player_adaptor.PlaybackStatus == "Stopped"
+    window.monitor.handle_event("timeupdate", timestamp=200.0, position=4.0, duration=180.0)
     assert service._player_adaptor.PlaybackStatus == "Playing"
     window.monitor.handle_event("pause")
     assert service._player_adaptor.PlaybackStatus == "Paused"
