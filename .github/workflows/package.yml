@@ -2,6 +2,14 @@ name: Build packages
 
 on:
   workflow_call:
+    inputs:
+      version:
+        description: Optional version override for an automatic release
+        type: string
+    outputs:
+      version:
+        description: Version embedded in the packages
+        value: ${{ jobs.source.outputs.version }}
 
 permissions:
   contents: read
@@ -20,9 +28,17 @@ jobs:
       - name: Determine and sync version
         id: version
         shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            if [[ ! "$REQUESTED_VERSION" =~ ^0\.0\.[0-9]+$ ]]; then
+              echo "Expected an automatic package version in the form 0.0.RUN_NUMBER" >&2
+              exit 1
+            fi
+            VERSION="$REQUESTED_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "Expected a version tag in the form vMAJOR.MINOR.PATCH" >&2
               exit 1

@@ -64,13 +64,14 @@ def test_debian_control_and_rules():
 def test_release_workflow_exists():
     release = _read(".github/workflows/release.yml")
     package = _read(".github/workflows/package.yml")
+    publish = _read(".github/workflows/publish.yml")
     ci = _read(".github/workflows/ci.yml")
     assert "tags:" in release and "github.ref_protected" in release
-    assert "contents: write" in release and "action-gh-release" in release
-    assert "sha256sum" in release
+    assert "contents: write" in release and "action-gh-release" in publish
+    assert "sha256sum" in publish
     for workflow in (ci, release):
         assert "uses: ./.github/workflows/package.yml" in workflow
-    for workflow in (ci, package):
+    for workflow in (ci.split("  release:", 1)[0], package):
         assert "contents: read" in workflow
         assert "contents: write" not in workflow
     assert "workflow_call:" in package
@@ -78,3 +79,18 @@ def test_release_workflow_exists():
     assert 'rpmbuild --define "_topdir $PWD/rpmbuild"' in package
     assert "dpkg-buildpackage" in package
     assert 'cp ../*.deb "$GITHUB_WORKSPACE/"' not in package
+
+
+def test_main_release_uses_ci_run_number_and_waits_for_checks():
+    ci = _read(".github/workflows/ci.yml")
+    package = _read(".github/workflows/package.yml")
+    publish = _read(".github/workflows/publish.yml")
+    assert "format('0.0.{0}', github.run_number)" in ci
+    job = ci.split("  release:", 1)[1]
+    assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in job
+    assert "needs: [lint-and-unit, integration, packaging]" in job
+    assert "contents: write" in job and "uses: ./.github/workflows/publish.yml" in job
+    assert 'tag: v${{ needs.packaging.outputs.version }}' in job
+    assert "REQUESTED_VERSION: ${{ inputs.version }}" in package
+    assert '-f sha="$GITHUB_SHA"' in publish
+    assert '[[ "$tagged_sha" != "$GITHUB_SHA" ]]' in publish
