@@ -1,8 +1,10 @@
+from types import SimpleNamespace
+
 import pytest
 from PySide6.QtCore import Qt
 
 from amazon_music_desktop.browser.profile import ProfileManager
-from amazon_music_desktop.main_window import MainWindow
+from amazon_music_desktop.main_window import MainWindow, PlaylistResult
 from amazon_music_desktop.services.configuration import ConfigService
 
 
@@ -81,7 +83,9 @@ def test_playlist_single_click_adds_songs_to_queue(window, monkeypatch):
     monkeypatch.setattr(
         window,
         "_fetch_playlist_songs",
-        lambda href, cb: cb([{"title": "S1", "artist": "A1"}, {"title": "S2", "artist": "A2"}]),
+        lambda href, cb: cb(PlaylistResult([
+            {"title": "S1", "artist": "A1"}, {"title": "S2", "artist": "A2"},
+        ])),
     )
     window._on_playlist_clicked(item)
     assert window.queue_panel.songs() == ["S1 — A1", "S2 — A2"]
@@ -98,7 +102,9 @@ def test_playlist_double_click_clears_queues_and_plays_first(window, monkeypatch
     monkeypatch.setattr(
         window,
         "_fetch_playlist_songs",
-        lambda href, cb: cb([{"title": "S1", "artist": "A1"}, {"title": "S2", "artist": "A2"}]),
+        lambda href, cb: cb(PlaylistResult([
+            {"title": "S1", "artist": "A1"}, {"title": "S2", "artist": "A2"},
+        ])),
     )
     navs = []
     monkeypatch.setattr(window, "_soft_navigate", lambda url: navs.append(url))
@@ -128,23 +134,13 @@ def test_next_playing_song_is_added_to_queue_automatically(window):
     assert window.queue_panel.songs() == ["First Song — Artist", "Second Song — Artist"]
 
 
-def test_fetcher_delivers_cached_songs(window, monkeypatch):
-    window._playlist_song_cache["https://music.amazon.fr/pl/1"] = [{"title": "Cached", "artist": ""}]
+def test_fetcher_delivers_cached_songs(window):
+    url = "https://music.amazon.fr/pl/1"
+    result = PlaylistResult([{"title": "Cached", "artist": ""}], total=735, partial=True)
+    window._playlist_song_cache[url] = result
     seen = []
-    window._fetch_playlist_songs("https://music.amazon.fr/pl/1", seen.append)
-    assert seen == [[{"title": "Cached", "artist": ""}]]
-    # no fetcher load was started for a cached href
-    assert window._fetch_pending is None
-
-
-def test_fetcher_does_not_cache_failures(window):
-    seen = []
-    url = "https://music.amazon.fr/my/playlists/FAIL1"
     window._fetch_playlist_songs(url, seen.append)
-    assert window._fetch_pending is not None
-    window._deliver_fetch([])
-    assert seen == [[]]
-    assert url not in window._playlist_song_cache
+    assert seen == [result]
     assert window._fetch_pending is None
 
 
@@ -178,50 +174,140 @@ def test_fetcher_view_has_real_viewport(window, qtbot):
     qtbot.waitUntil(probe_viewport, timeout=30000)
 
 
-def test_fetcher_load_failure_does_not_deliver_immediately(window):
+@pytest.fixture
+def fetcher(window, monkeypatch):
+    timers = []
+    scripts = []
+    api = SimpleNamespace(
+        load=lambda url: None,
+        runJavaScript=lambda script, callback=None: scripts.append((script, callback)),
+    )
+    monkeypatch.setattr(window, "_fetcher_page", api)
+    monkeypatch.setattr(
+        "amazon_music_desktop.main_window.QTimer",
+        SimpleNamespace(singleShot=lambda delay, context, callback: timers.append(callback)),
+    )
+    return timers, scripts
+
+
+def test_stale_timer_and_javascript_callback_are_ignored(window, fetcher):
+    timers, scripts = fetcher
+    first = "https://music.amazon.fr/my/playlists/A"
+    second = "https://music.amazon.fr/my/playlists/B"
     seen = []
-    window._fetch_token += 1
-    window._fetch_pending = (window._fetch_token, seen.append)
-    window._fetch_callbacks = [seen.append]
-    window._on_fetcher_load_finished(False)
-    assert seen == []  # redirect/interrupted loads probe instead of failing
-    window._fetch_pending = None
-    window._fetch_callbacks = []
+    window._fetch_playlist_songs(first, seen.append)
+    active = window._fetch_pending
+    old_timer = timers.pop(0)
+    old_timer()
+    _, old_javascript = scripts.pop(0)
+    window._fetch_playlist_songs(second, seen.append)
+    window._finish_fetch(active, complete=False)
+    assert first not in window._playlist_song_cache
+    assert window._fetch_pending.href == second
+
+    old_timer()
+    old_javascript({"href": first, "items": [{"title": "Stale", "position": "0"}]})
+    assert not scripts
+    assert window._fetch_pending.attempts == 0
+    assert not window._fetch_pending.songs
+
+    timers.pop(0)()
+    _, javascript = scripts.pop(0)
+    javascript({"href": second, "total": 1, "items": [{"title": "Current", "position": "0"}]})
+    assert len(seen) == 2
+    assert [song["title"] for song in seen[1].songs] == ["Current"]
 
 
-def test_fetcher_probe_scheduling_is_deduped(window):
-    window._fetch_probe_scheduled = False
-    window._schedule_fetcher_probe(60000)
-    assert window._fetch_probe_scheduled is True
-    window._schedule_fetcher_probe(60000)  # second schedule is a no-op
-    qtbot_done = window._fetch_probe_scheduled
-    window._fetch_probe_scheduled = False
-    assert qtbot_done is True
+def test_fetcher_preserves_duplicate_occurrences_across_scrolls(window, fetcher):
+    from amazon_music_desktop.browser.playlist_bridge import PLAYLIST_SCROLL_JS
 
-
-def test_fetcher_accumulates_screenfuls_until_no_new_rows(window):
-    # Virtualized lists render only a screenful at a time: each probe
-    # after scrolling contributes a few new rows, and the fetch must
-    # deliver the union only after scrolling stops producing new rows.
+    timers, scripts = fetcher
+    url = "https://music.amazon.fr/my/playlists/A"
     seen = []
-    window._fetch_token += 1
-    window._fetch_pending = (window._fetch_token, seen.append)
-    window._fetch_callbacks = [seen.append]
-    window._fetch_collected = {}
-    window._fetch_stale_probes = 0
-    window._fetch_attempts = 1
-    window._on_fetcher_songs({"items": [
-        {"title": "A", "artist": "X"}, {"title": "B", "artist": "Y"}]})
-    assert seen == [] and len(window._fetch_collected) == 2
-    window._fetch_attempts = 2
-    window._on_fetcher_songs({"items": [
-        {"title": "B", "artist": "Y"}, {"title": "C", "artist": "Z"}]})
-    assert seen == [] and len(window._fetch_collected) == 3
-    window._on_fetcher_songs({"items": [{"title": "C", "artist": "Z"}]})
-    assert seen == []  # one stale probe: may just be slow rendering
-    window._on_fetcher_songs({"items": [{"title": "C", "artist": "Z"}]})
-    assert seen == [[
-        {"title": "A", "artist": "X"},
-        {"title": "B", "artist": "Y"},
-        {"title": "C", "artist": "Z"},
-    ]]
+    window._fetch_playlist_songs(url, seen.append)
+    window._fetch_playlist_songs(url, lambda result: window._queue_playlist_songs("Mix", result))
+
+    a = {"title": "A", "artist": "X", "position": "0", "track_id": "track-a"}
+    b = {"title": "B", "artist": "Y", "position": "1"}
+    repeat = {**a, "position": "2"}
+    timers.pop(0)()
+    assert len(scripts) == 1
+    _, javascript = scripts.pop(0)
+    javascript({"href": url, "items": [a, b], "total": 3})
+    assert scripts.pop(0) == (PLAYLIST_SCROLL_JS, None)
+    assert seen == []
+    timers.pop(0)()
+    _, javascript = scripts.pop(0)
+    javascript({"href": url, "items": [b, repeat], "total": 3, "at_end": True})
+    assert seen == [PlaylistResult([a, b, repeat], total=3)]
+    assert window.queue_panel.songs() == ["A — X", "B — Y", "A — X"]
+
+
+def test_fetcher_reports_playlist_limit(window, fetcher, monkeypatch):
+    monkeypatch.setattr("amazon_music_desktop.main_window.MAX_PLAYLIST_SONGS", 2)
+    timers, scripts = fetcher
+    url = "https://music.amazon.fr/my/playlists/A"
+    window._fetch_playlist_songs(url, lambda result: window._queue_playlist_songs("Mix", result))
+    timers.pop(0)()
+    _, javascript = scripts.pop(0)
+    javascript({"href": url, "items": [
+        {"title": "A", "position": "0"}, {"title": "B", "position": "1"},
+    ], "total": 735})
+    assert window.queue_panel.songs() == ["A", "B"]
+    assert "2 of 735 tracks queued" in window.queue_panel.note.text()
+    assert window._playlist_song_cache[url].partial
+
+
+def test_playlist_bridge_targets_track_scroller(qtbot):
+    import json
+
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    from amazon_music_desktop.browser.playlist_bridge import (
+        PLAYLIST_SCROLL_JS,
+        PLAYLIST_SONGS_PROBE_JS,
+        parse_playlist_probe,
+    )
+
+    view = QWebEngineView()
+    qtbot.addWidget(view)
+    view.resize(800, 600)
+    page = view.page()
+    html = """
+    <main>
+      <section id="tracks" style="height: 64px; overflow-y: auto">
+        <div data-testid="musicRow" aria-posinset="1" aria-setsize="3"
+             style="height: 48px"><span data-testid="trackTitle">A</span></div>
+        <div data-testid="musicRow" aria-posinset="2" aria-setsize="3"
+             style="height: 48px"><span data-testid="trackTitle">B</span></div>
+        <div data-testid="musicRow" aria-posinset="3" aria-setsize="3"
+             style="height: 48px"><span data-testid="trackTitle">A</span></div>
+      </section>
+      <aside id="carousel" style="height: 64px; overflow-y: auto">
+        <div style="height: 500px">Other content</div>
+      </aside>
+    </main>
+    """
+    view.show()
+    with qtbot.waitSignal(page.loadFinished, timeout=10000):
+        page.setHtml(html)
+
+    def evaluate(script):
+        results = []
+        page.runJavaScript(script, results.append)
+        qtbot.waitUntil(lambda: len(results) == 1)
+        return results[0]
+
+    songs, total, at_end, _ = parse_playlist_probe(evaluate(PLAYLIST_SONGS_PROBE_JS))
+    assert [(song["title"], song["position"]) for song in songs] == [
+        ("A", "index:1"), ("B", "index:2"), ("A", "index:3"),
+    ]
+    assert total == 3
+    assert not at_end
+    evaluate(PLAYLIST_SCROLL_JS)
+    tracks, carousel = json.loads(evaluate(
+        "JSON.stringify([document.querySelector('#tracks').scrollTop,"
+        "document.querySelector('#carousel').scrollTop])"
+    ))
+    assert tracks > 0
+    assert carousel == 0

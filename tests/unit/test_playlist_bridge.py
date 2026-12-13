@@ -79,7 +79,7 @@ def test_playlists_probe_selectors_and_shape():
 def test_songs_probe_selectors_and_shape():
     assert "track" in PLAYLIST_SONGS_PROBE_JS
     assert "artist" in PLAYLIST_SONGS_PROBE_JS
-    assert "JSON.stringify({items:items})" in PLAYLIST_SONGS_PROBE_JS
+    assert "JSON.stringify({items:items,total:total,at_end:atEnd" in PLAYLIST_SONGS_PROBE_JS
 
 
 def test_play_first_song_js_substitutes_dock():
@@ -94,5 +94,4 @@ def test_play_first_song_js_substitutes_dock():
 
 def test_playlist_scroll_js_exists():
     from amazon_music_desktop.browser.playlist_bridge import PLAYLIST_SCROLL_JS
-    assert "scrollBy" in PLAYLIST_SCROLL_JS
     assert "scrollTop" in PLAYLIST_SCROLL_JS

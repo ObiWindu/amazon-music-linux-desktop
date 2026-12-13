@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-unit:
     runs-on: ubuntu-24.04
@@ -58,9 +61,4 @@ jobs:
         run: xvfb-run -a python -m pytest tests/integration -q
 
   packaging:
-    # Builds the source tarball + Arch/RPM/DEB packages on every push/PR
-    # (artifacts are attached to the run); the same workflow creates the
-    # GitHub Release when a version tag is pushed.
-    uses: ./.github/workflows/release.yml
-    permissions:
-      contents: read
+    uses: ./.github/workflows/package.yml

@@ -1,0 +1,178 @@
+name: Build packages
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Determine and sync version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Expected a version tag in the form vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            fi
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          python3 - "$VERSION" <<'PY'
+          import re, sys
+          from pathlib import Path
+          version = sys.argv[1]
+          def sub(path, pattern, repl):
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              new, n = re.subn(pattern, repl, text, count=1, flags=re.M)
+              assert n == 1, f"pattern not found in {path}: {pattern}"
+              p.write_text(new, encoding="utf-8")
+          sub("pyproject.toml", r'^version\s*=.*$', f'version = "{version}"')
+          sub("src/amazon_music_desktop/__init__.py", r'^__version__\s*=.*$', f'__version__ = "{version}"')
+          sub("packaging/rpm/amazon-music-desktop.spec", r'^Version:\s*.*$', f"Version:        {version}")
+          sub("packaging/arch/PKGBUILD", r'^pkgver=.*$', f"pkgver={version}")
+          for flavour in ("debian", "ubuntu"):
+              sub(f"packaging/{flavour}/changelog",
+                  r'^amazon-music-desktop \([^)]*\)',
+                  f"amazon-music-desktop ({version}-1)")
+          print(f"synced version {version}")
+          PY
+      - name: Create source tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          mkdir -p dist
+          tar \
+            --exclude=.git \
+            --exclude=.ruff_cache --exclude=.mypy_cache --exclude=.pytest_cache \
+            --exclude=__pycache__ \
+            --exclude=dist \
+            --exclude='packaging/arch/*.tar.gz' \
+            --exclude='packaging/arch/*.pkg.tar.*' \
+            --exclude='packaging/arch/src' \
+            --exclude='packaging/arch/pkg' \
+            -czf "dist/amazon-music-desktop-${VERSION}.tar.gz" \
+            --transform "s|^|amazon-music-desktop-${VERSION}/|" .
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-${{ steps.version.outputs.version }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  deb:
+    name: Debian package
+    needs: source
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-${{ needs.source.outputs.version }}
+          path: dist-src
+      - name: Build .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y debhelper
+          mkdir -p build
+          tar -xzf dist-src/*.tar.gz -C build --strip-components=1
+          cp -r build/packaging/debian build/debian
+          cd build
+          dpkg-buildpackage -us -uc -b
+          ls -lh ../*.deb
+      - name: Install and smoke-test the .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get install -y --no-install-recommends ./*.deb
+          python3 -c "from amazon_music_desktop.app import main; print('import ok')"
+          test -x /usr/bin/amazon-music-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: "*.deb"
+          if-no-files-found: error
+
+  rpm:
+    name: Fedora RPM
+    needs: source
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:44
+    steps:
+      - name: Install build tools
+        run: dnf install -y rpm-build python3 python3-devel tar
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-${{ needs.source.outputs.version }}
+          path: dist-src
+      - name: Build RPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.source.outputs.version }}"
+          mkdir -p build rpmbuild/{SPECS,SOURCES,RPMS,SRPMS}
+          tar -xzf dist-src/*.tar.gz -C build --strip-components=1
+          cp "build/packaging/rpm/amazon-music-desktop.spec" rpmbuild/SPECS/
+          cp "dist-src/amazon-music-desktop-${VERSION}.tar.gz" rpmbuild/SOURCES/
+          rpmbuild --define "_topdir $PWD/rpmbuild" \
+            -ba "$PWD/rpmbuild/SPECS/amazon-music-desktop.spec"
+          mkdir -p out
+          cp rpmbuild/RPMS/*/*.rpm rpmbuild/SRPMS/*.rpm out/
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: "out/*.rpm"
+          if-no-files-found: error
+
+  arch:
+    name: Arch Linux package
+    needs: source
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux/archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel python pyside6 qt6-webengine tar
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-${{ needs.source.outputs.version }}
+          path: dist-src
+      - name: Build package
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          mkdir -p build
+          tar -xzf dist-src/*.tar.gz -C build --strip-components=1
+          cp dist-src/*.tar.gz build/packaging/arch/
+          chown -R builder build
+          su builder -c 'cd "$1/packaging/arch" && makepkg --noconfirm' _ "$PWD/build"
+          mkdir -p out
+          cp build/packaging/arch/*.pkg.tar.* out/
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: "out/*.pkg.tar.*"
+          if-no-files-found: error

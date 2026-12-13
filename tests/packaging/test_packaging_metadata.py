@@ -62,11 +62,19 @@ def test_debian_control_and_rules():
 
 
 def test_release_workflow_exists():
-    workflow = _read(".github/workflows/release.yml")
-    assert "tags:" in workflow
-    assert "workflow_call" in workflow
-    assert "sha256sum" in workflow
-    assert "action-gh-release" in workflow
-    assert "makepkg" in workflow
-    assert "rpmbuild" in workflow
-    assert "dpkg-buildpackage" in workflow
+    release = _read(".github/workflows/release.yml")
+    package = _read(".github/workflows/package.yml")
+    ci = _read(".github/workflows/ci.yml")
+    assert "tags:" in release and "github.ref_protected" in release
+    assert "contents: write" in release and "action-gh-release" in release
+    assert "sha256sum" in release
+    for workflow in (ci, release):
+        assert "uses: ./.github/workflows/package.yml" in workflow
+    for workflow in (ci, package):
+        assert "contents: read" in workflow
+        assert "contents: write" not in workflow
+    assert "workflow_call:" in package
+    assert "makepkg" in package
+    assert 'rpmbuild --define "_topdir $PWD/rpmbuild"' in package
+    assert "dpkg-buildpackage" in package
+    assert 'cp ../*.deb "$GITHUB_WORKSPACE/"' not in package

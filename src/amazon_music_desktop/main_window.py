@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
@@ -40,10 +41,11 @@ from .browser.player_bridge import (
     volume_js,
 )
 from .browser.playlist_bridge import (
+    MAX_PLAYLIST_SONGS,
     PLAYLIST_SCROLL_JS,
     PLAYLIST_SONGS_PROBE_JS,
     PLAYLISTS_PROBE_JS,
-    parse_playlist_songs_result,
+    parse_playlist_probe,
     parse_playlists_result,
     play_first_song_js,
 )
@@ -84,6 +86,34 @@ _SOFT_NAV_JS = (
     "}catch(e){return 'error';}"
     "})()"
 )
+
+
+@dataclass
+class PlaylistResult:
+    songs: list[dict[str, str]] = field(default_factory=list)
+    total: int | None = None
+    partial: bool = False
+
+    def queue_summary(self, added: int) -> str:
+        total = self.total or len(self.songs)
+        if total > added:
+            return f"{added} of {total} tracks queued"
+        if self.partial:
+            return f"{added} tracks queued (playlist incomplete)"
+        return f"{added} tracks queued"
+
+
+PlaylistCallback = Callable[[PlaylistResult], None]
+
+
+@dataclass
+class PlaylistFetch:
+    href: str
+    callbacks: list[PlaylistCallback]
+    attempts: int = 0
+    songs: dict[str, dict[str, str]] = field(default_factory=dict)
+    total: int | None = None
+    stable_end: bool = False
 
 
 class WebPage(QWebEnginePage):
@@ -176,16 +206,10 @@ class MainWindow(QMainWindow):
         # playlist fetching state: an offscreen page loads playlist URLs so
         # queuing a playlist never navigates (or stops playback on) the
         # visible view. A token guards against stale async results.
-        self._fetch_token = 0
-        self._fetch_href = ""
-        self._fetch_pending: tuple[int, Callable[[list[dict[str, str]]], None]] | None = None
-        self._fetch_callbacks: list[Callable[[list[dict[str, str]]], None]] = []
-        self._fetch_queue: list[tuple[str, Callable[[list[dict[str, str]]], None]]] = []
-        self._fetch_attempts = 0
-        self._fetch_probe_scheduled = False
-        self._fetch_collected: dict[tuple[str, str], dict[str, str]] = {}
-        self._fetch_stale_probes = 0
-        self._playlist_song_cache: dict[str, list[dict[str, str]]] = {}
+        self._fetch_pending: PlaylistFetch | None = None
+        self._fetch_queue: list[tuple[str, PlaylistCallback]] = []
+        self._playlist_song_cache: dict[str, PlaylistResult] = {}
+        self._queued_playlist_urls: set[str] = set()
         self._pending_play_href = ""
         self._play_first_armed = False
         self._play_first_done = False
@@ -283,6 +307,7 @@ class MainWindow(QMainWindow):
         # Assemble the final central layout once: top row (sidebar +
         # stack + right queue panel) above the bottom player bar.
         self.queue_panel = QueuePanel()
+        self.queue_panel.clear_btn.clicked.connect(lambda: self._queued_playlist_urls.clear())
         central = QWidget(self)
         self.setCentralWidget(central)
         outer_layout = QVBoxLayout(central)
@@ -319,7 +344,6 @@ class MainWindow(QMainWindow):
         self._fetcher_view.move(0, 0)
         self._fetcher_page = WebPage(self.profile, self.policy, None, self._fetcher_view)
         self._fetcher_view.setPage(self._fetcher_page)
-        self._fetcher_page.loadFinished.connect(self._on_fetcher_load_finished)
         self._fetcher_host.lower()
         self._fetcher_host.hide()
 
@@ -506,7 +530,9 @@ class MainWindow(QMainWindow):
             return
         name = item.text()
         self.status_label.setText(f"Fetching songs of {name}…")
-        self._fetch_playlist_songs(href, lambda songs, n=name: self._queue_playlist_songs(n, songs))
+        self._fetch_playlist_songs(
+            href, lambda result: self._queue_playlist_songs(name, result, href)
+        )
 
     def _on_playlist_double_clicked(self, item) -> None:
         """Double click: clear the queue, add the playlist, play its first song."""
@@ -515,41 +541,51 @@ class MainWindow(QMainWindow):
             return
         name = item.text()
         self.status_label.setText(f"Loading {name}…")
-        self._fetch_playlist_songs(href, lambda songs, n=name, h=href: self._play_playlist(n, h, songs))
+        self._fetch_playlist_songs(href, lambda result: self._play_playlist(name, href, result))
 
     @staticmethod
     def _is_playlist_url(url: str) -> bool:
         return "/playlists/" in url.split("?")[0].split("#")[0]
 
     def _maybe_queue_current_playlist(self) -> None:
-        """A playlist started playing from the page: queue all its songs.
-
-        The queue panel otherwise learns only the song being played (one row
-        per track change). When the current page URL is a playlist, fetch the
-        full track list through the offscreen page (cached per URL) and add
-        every song to the player queue; songs already queued are skipped.
-        """
+        """Seed the queue when playback starts on a playlist page."""
         url = self.current_url()
-        if not self._is_playlist_url(url):
+        if not self._is_playlist_url(url) or url in self._queued_playlist_urls:
             return
         name = url.rstrip("/").split("/")[-1] or "playlist"
-        self._fetch_playlist_songs(url, lambda songs, n=name: self._queue_playlist_songs(n, songs))
 
-    def _queue_playlist_songs(self, name: str, songs: list[dict[str, str]]) -> None:
-        if not songs:
+        def seed_queue(result: PlaylistResult) -> None:
+            if self.current_url() == url and url not in self._queued_playlist_urls:
+                if result.songs and not self.queue_panel.manual_queue:
+                    self.queue_panel.clear_queue()
+                self._queue_playlist_songs(name, result, url)
+
+        self._fetch_playlist_songs(url, seed_queue)
+
+    def _queue_playlist_songs(self, name: str, result: PlaylistResult, href: str = "") -> None:
+        if not result.songs:
             self.status_label.setText(f"No songs found for {name}")
             return
-        # from now on the panel is user-managed: the page scrape must not
-        # wipe the queued songs on the next poll
         self.queue_panel.set_manual_queue(True)
-        added = self.queue_panel.add_songs(songs)
-        self.status_label.setText(f"Added {added} songs from {name} to the queue")
+        added = self.queue_panel.add_songs(result.songs)
+        if added and href:
+            self._queued_playlist_urls.add(href)
+        summary = result.queue_summary(added)
+        if result.partial or added < len(result.songs):
+            self.queue_panel.set_queue_notice(f"{name}: {summary}")
+        self.status_label.setText(f"{name}: {summary}")
 
-    def _play_playlist(self, name: str, href: str, songs: list[dict[str, str]]) -> None:
+    def _play_playlist(self, name: str, href: str, result: PlaylistResult) -> None:
         self.queue_panel.set_manual_queue(True)
         self.queue_panel.clear_queue()
-        added = self.queue_panel.add_songs(songs)
-        self.status_label.setText(f"Playing {name} ({added} songs queued)")
+        self._queued_playlist_urls.clear()
+        added = self.queue_panel.add_songs(result.songs)
+        if added:
+            self._queued_playlist_urls.add(href)
+        summary = result.queue_summary(added)
+        if result.partial or added < len(result.songs):
+            self.queue_panel.set_queue_notice(f"{name}: {summary}")
+        self.status_label.setText(f"Playing {name} ({summary})")
         # Playback authority stays the visible page: navigate it to the
         # playlist (soft, so a playing song is not interrupted), then click
         # the first song once the SPA has rendered.
@@ -558,39 +594,26 @@ class MainWindow(QMainWindow):
         self._play_first_done = False
         self._soft_navigate(href)
 
-    def _fetch_playlist_songs(self, href: str, callback) -> None:
-        """Fetch a playlist's songs through the offscreen page (cached by href).
-
-        Only non-empty results are cached — a transient miss must be
-        retried next time, not served from cache for the whole session.
-        Concurrent requests for the same href share one fetch; requests
-        for a different href queue behind the in-flight fetch instead of
-        overwriting (and silently dropping) its callback.
-        """
+    def _fetch_playlist_songs(self, href: str, callback: PlaylistCallback) -> None:
+        """Share in-flight fetches for the same URL and serialize page loads."""
         if self.policy.decide(href) != NavigationDecision.ALLOW:
-            callback([])
+            callback(PlaylistResult())
             return
         cached = self._playlist_song_cache.get(href)
-        if cached:
+        if cached is not None:
             callback(cached)
             return
-        if self._fetch_pending is not None:
-            if href == self._fetch_href:
-                self._fetch_callbacks.append(callback)
-            else:
-                self._fetch_queue.append((href, callback))
-            return
-        self._start_fetch(href, callback)
+        request = self._fetch_pending
+        if request is None:
+            self._start_fetch(href, callback)
+        elif href == request.href:
+            request.callbacks.append(callback)
+        else:
+            self._fetch_queue.append((href, callback))
 
-    def _start_fetch(self, href: str, callback) -> None:
-        self._fetch_token += 1
-        self._fetch_href = href
-        self._fetch_pending = (self._fetch_token, callback)
-        self._fetch_callbacks = [callback]
-        self._fetch_attempts = 0
-        self._fetch_probe_scheduled = False
-        self._fetch_collected = {}
-        self._fetch_stale_probes = 0
+    def _start_fetch(self, href: str, callback: PlaylistCallback) -> None:
+        request = PlaylistFetch(href, [callback])
+        self._fetch_pending = request
         try:
             self._fetcher_host.show()
             self._fetcher_view.show()
@@ -598,132 +621,90 @@ class MainWindow(QMainWindow):
             self._fetcher_page.load(QUrl(href))
         except Exception as exc:
             log.warning("playlist fetch failed to start: %s", exc)
-            self._deliver_fetch([])
-
-    # Probe budgets: the SPA needs time to hydrate and fetch its data after
-    # loadFinished (auth check, API calls), so an *empty* result is only
-    # accepted after 8 attempts. Once rows appear, the track list is
-    # virtualized — only a screenful of rows is in the DOM — so the
-    # fetcher scrolls and re-probes, accumulating songs until two
-    # consecutive probes add nothing new (end of list), capped at
-    # _FETCH_MAX_PROBES cycles / _FETCH_MAX_SONGS songs.
-    _FETCH_MAX_ATTEMPTS = 8
-    _FETCH_MAX_PROBES = 40
-    _FETCH_MAX_SONGS = 500
-
-    def _on_fetcher_load_finished(self, ok: bool) -> None:
-        if self._fetch_pending is None:
+            self._finish_fetch(request, complete=False)
             return
-        if not ok:
-            # A redirect chain can surface loadFinished(False) for an
-            # interrupted interim load before the real page arrives; do
-            # not fail the fetch instantly — let the probe loop decide.
-            log.debug("fetcher loadFinished reported failure; probing anyway")
-        # the SPA renders after load; probe again until track rows appear
-        self._schedule_fetcher_probe(900)
+        QTimer.singleShot(900, self, lambda: self._run_fetcher_probe(request))
 
-    def _schedule_fetcher_probe(self, delay_ms: int) -> None:
-        if self._fetch_probe_scheduled:
-            return  # one probe chain per fetch (redirects fire repeatedly)
-        self._fetch_probe_scheduled = True
-        QTimer.singleShot(delay_ms, self._run_fetcher_probe)
+    _FETCH_MAX_EMPTY_PROBES = 20
+    _FETCH_MAX_PROBES = 100
 
-    def _run_fetcher_probe(self) -> None:
-        self._fetch_probe_scheduled = False
-        pending = self._fetch_pending
-        if pending is None or pending[0] != self._fetch_token:
+    def _run_fetcher_probe(self, request: PlaylistFetch) -> None:
+        if request is not self._fetch_pending:
             return
-        self._fetch_attempts += 1
-        if self._fetch_attempts > self._FETCH_MAX_PROBES and self._fetch_collected:
-            self._deliver_fetch(list(self._fetch_collected.values()))
+        request.attempts += 1
+        try:
+            self._fetcher_page.runJavaScript(
+                PLAYLIST_SONGS_PROBE_JS, lambda result: self._on_fetcher_songs(request, result)
+            )
+        except Exception as exc:
+            log.warning("playlist probe failed: %s", exc)
+            self._finish_fetch(request, complete=False)
+
+    def _on_fetcher_songs(self, request: PlaylistFetch, result) -> None:
+        if request is not self._fetch_pending:
+            return
+        songs, total, at_end, href = parse_playlist_probe(result)
+        expected = QUrl(request.href)
+        observed = QUrl(href)
+        # A probe can run while the previous document is still displayed.
+        if (observed.host(), observed.path().rstrip("/")) != (
+            expected.host(), expected.path().rstrip("/")
+        ):
+            songs, total, at_end = [], None, False
+
+        previous_count = len(request.songs)
+        for index, song in enumerate(songs):
+            position = song.get("position", str(index))
+            request.songs[position] = song
+        count = len(request.songs)
+        if total is not None:
+            request.total = max(request.total or 0, total)
+        # Probe the end twice to give a lazily appended batch time to render.
+        stable_end = bool(count and at_end and count == previous_count)
+        complete = (request.total == count and count > 0) or (
+            stable_end and request.stable_end and request.total is None
+        )
+        request.stable_end = stable_end
+        if complete or count > MAX_PLAYLIST_SONGS or (
+            count >= MAX_PLAYLIST_SONGS and (request.total or 0) > count
+        ):
+            self._finish_fetch(request, complete=complete)
+            return
+        limit = self._FETCH_MAX_PROBES if count else self._FETCH_MAX_EMPTY_PROBES
+        if request.attempts >= limit:
+            self._finish_fetch(request, complete=False)
             return
         try:
-            # Scroll first so the virtualized list renders the next
-            # screenful of rows, then probe shortly after (the SPA needs
-            # a beat to render the newly exposed rows).
-            self._fetcher_page.runJavaScript(PLAYLIST_SCROLL_JS)
+            if songs and not at_end:
+                self._fetcher_page.runJavaScript(PLAYLIST_SCROLL_JS)
         except Exception as exc:
             log.warning("playlist scroll failed: %s", exc)
-            self._deliver_fetch(list(self._fetch_collected.values()))
+            self._finish_fetch(request, complete=False)
             return
-        QTimer.singleShot(450, self._run_fetcher_probe_js)
-        limit = self._FETCH_MAX_ATTEMPTS if not self._fetch_collected else self._FETCH_MAX_PROBES
-        if self._fetch_attempts < limit:
-            self._schedule_fetcher_probe(900)
+        QTimer.singleShot(450 if songs else 900, self, lambda: self._run_fetcher_probe(request))
 
-    def _run_fetcher_probe_js(self) -> None:
-        pending = self._fetch_pending
-        if pending is None or pending[0] != self._fetch_token:
+    def _finish_fetch(self, request: PlaylistFetch, *, complete: bool) -> None:
+        if request is not self._fetch_pending:
             return
-        try:
-            self._fetcher_page.runJavaScript(PLAYLIST_SONGS_PROBE_JS, self._on_fetcher_songs)
-        except Exception as exc:
-            log.warning("playlist songs probe failed: %s", exc)
-            self._deliver_fetch(list(self._fetch_collected.values()))
-
-    def _on_fetcher_songs(self, result) -> None:
-        pending = self._fetch_pending
-        if pending is None or pending[0] != self._fetch_token:
-            return
-        songs = parse_playlist_songs_result(result) or []
-        new_songs = 0
-        for song in songs:
-            key = (song["title"], song["artist"])
-            if key not in self._fetch_collected:
-                self._fetch_collected[key] = song
-                new_songs += 1
-        if new_songs:
-            self._fetch_stale_probes = 0
-        elif self._fetch_collected:
-            self._fetch_stale_probes += 1
-        if self._fetch_collected:
-            if (
-                len(self._fetch_collected) >= self._FETCH_MAX_SONGS
-                or self._fetch_stale_probes >= 2
-                or self._fetch_attempts >= self._FETCH_MAX_PROBES
-            ):
-                collected = list(self._fetch_collected.values())
-                log.info(
-                    "playlist fetch collected %d songs after %d probes",
-                    len(collected), self._fetch_attempts,
-                )
-                self._deliver_fetch(collected)
-            return
-        if self._fetch_attempts >= self._FETCH_MAX_ATTEMPTS:
-            log.info("playlist fetch found no songs after %d probes", self._fetch_attempts)
-            self._deliver_fetch([])
-
-    def _deliver_fetch(self, songs: list[dict[str, str]]) -> None:
-        pending = self._fetch_pending
-        if pending is None:
-            return
-        callbacks = list(self._fetch_callbacks) or [pending[1]]
-        href = self._fetch_href
+        count = len(request.songs)
+        result = PlaylistResult(
+            list(request.songs.values())[:MAX_PLAYLIST_SONGS],
+            max(request.total, count) if request.total is not None else (count if complete else None),
+            not complete or count > MAX_PLAYLIST_SONGS,
+        )
         self._fetch_pending = None
-        self._fetch_callbacks = []
-        self._fetch_probe_scheduled = False
-        self._fetch_collected = {}
-        self._fetch_stale_probes = 0
         self._fetcher_host.hide()
-        if href and songs:
-            self._playlist_song_cache[href] = songs
-        for cb in callbacks:
-            cb(songs)
-        if self._fetch_queue:
-            next_href, next_cb = self._fetch_queue.pop(0)
-            cached = self._playlist_song_cache.get(next_href)
-            if cached:
-                next_cb(cached)
-                # drain any further already-cached queued requests
-                while self._fetch_queue:
-                    h2, cb2 = self._fetch_queue[0]
-                    c2 = self._playlist_song_cache.get(h2)
-                    if not c2:
-                        break
-                    self._fetch_queue.pop(0)
-                    cb2(c2)
-            else:
-                self._start_fetch(next_href, next_cb)
+        reached_cap = (
+            len(result.songs) == MAX_PLAYLIST_SONGS
+            and max(request.total or 0, count) > MAX_PLAYLIST_SONGS
+        )
+        if result.songs and (complete or reached_cap):
+            self._playlist_song_cache[request.href] = result
+        for callback in request.callbacks:
+            callback(result)
+        while self._fetch_pending is None and self._fetch_queue:
+            href, callback = self._fetch_queue.pop(0)
+            self._fetch_playlist_songs(href, callback)
 
     def _try_play_first_song(self) -> None:
         """Click the first song of a double-clicked playlist (retried by timers)."""

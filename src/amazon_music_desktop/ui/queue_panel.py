@@ -103,6 +103,7 @@ class QueuePanel(QFrame):
         layout.addWidget(self.list, 1)
         self._current_key = ""
         self._manual = False
+        self._queue_notice = ""
         self._bold = QFont()
         self._bold.setBold(True)
         self._play_icon = _play_icon()
@@ -187,12 +188,10 @@ class QueuePanel(QFrame):
         Accepts labels (str), ``(title, artist)`` pairs, or
         ``{"title": ..., "artist": ...}`` dicts. Rows are appended as
         upcoming entries: the current-song highlight is re-affirmed but no
-        row is treated as playing. Songs already in the list are skipped, so
-        queueing a playlist never duplicates the song that is already
-        playing. Returns the number of rows added.
+        row is treated as playing. Repeated songs occupy separate rows.
+        Returns the number of tracks accepted within the queue limit.
         """
         added = 0
-        existing = {self.list.item(i).text() for i in range(self.list.count())}
         for song in songs:
             title, artist = "", ""
             if isinstance(song, dict):
@@ -204,15 +203,15 @@ class QueuePanel(QFrame):
             else:
                 title = str(song or "")
             label = track_label(title, artist)
-            if not label or label in existing:
+            if self.list.count() >= MAX_ROWS:
+                break
+            if not label:
                 continue
-            existing.add(label)
             item = QListWidgetItem(label)
             item.setToolTip(label)
             self.list.addItem(item)
             added += 1
         if added:
-            self._trim_rows()
             self._highlight_current()
             self.list.scrollToBottom()
             self._sync_note()
@@ -263,9 +262,13 @@ class QueuePanel(QFrame):
         self.note.setText(note or "")
         self.note.setVisible(bool(note))
 
+    def set_queue_notice(self, notice: str) -> None:
+        self._queue_notice = notice
+        self._sync_note()
+
     def _sync_note(self) -> None:
         if self.has_songs():
-            self.set_note("")
+            self.set_note(self._queue_notice)
         else:
             self.set_note("No songs yet — press play")
 
@@ -306,6 +309,7 @@ class QueuePanel(QFrame):
         return result
 
     def clear_history(self) -> None:
+        self._queue_notice = ""
         self.list.clear()
         self._current_key = ""
         self._sync_note()

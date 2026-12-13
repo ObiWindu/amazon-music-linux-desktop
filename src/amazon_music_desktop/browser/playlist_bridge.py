@@ -31,7 +31,7 @@ from typing import Any
 from .navigation import NavigationDecision, classify_url
 
 _MAX_PLAYLISTS = 60
-_MAX_SONGS = 500
+MAX_PLAYLIST_SONGS = 500
 
 # Scrape playlist entries (name + href) from a playlists index page. The
 # index link itself ("/my/playlists") is skipped so only real playlists are
@@ -65,7 +65,7 @@ PLAYLISTS_PROBE_JS = (
 
 # Scrape the track rows of a playlist page into {title, artist} items.
 # Title/artist child elements are preferred; the row's aria-label/text is
-# the fallback. Rows are deduped by title+artist and capped.
+# the fallback. Each playlist occurrence keeps its own position.
 _PLAYLIST_ROW_SELECTORS = (
     '[data-testid*="track" i],'
     '[data-testid*="song" i],'
@@ -93,13 +93,40 @@ def _topmost_rows_js() -> str:
     return _ROWS_TOPMOST_JS.replace("__SEL__", json.dumps(_PLAYLIST_ROW_SELECTORS))
 
 
+# Choose the scrollable ancestor serving the most track rows. Ignore
+# independent carousels and scroll only the selected container.
+_PLAYLIST_CONTAINER_JS = """
+var mainRows = rows.filter(row => row.closest('main,[role=main]'));
+if (mainRows.length) rows = mainRows;
+var root = document.scrollingElement;
+var counts = new Map();
+for (const row of rows) {
+    var parent = row.parentElement;
+    while (parent && parent !== root) {
+        if (parent.clientHeight > 0 && parent.scrollHeight > parent.clientHeight &&
+            /^(auto|scroll|overlay)$/.test(getComputedStyle(parent).overflowY)) break;
+        parent = parent.parentElement;
+    }
+    parent = parent || root;
+    counts.set(parent, (counts.get(parent) || 0) + 1);
+}
+var container = root;
+for (const [candidate, count] of counts) {
+    if (count > (counts.get(container) || 0)) container = candidate;
+}
+var origin = container === root ? 0 : container.getBoundingClientRect().top;
+"""
+
+
 PLAYLIST_SONGS_PROBE_JS = (
     "(function(){"
     + _topmost_rows_js()
+    + _PLAYLIST_CONTAINER_JS
     + "function txt(el){return ((el&&el.textContent)||'').replace(/\\s+/g,' ').trim();}"
-    "var items=[];var seen={};"
-    "for(var i=0;i<rows.length&&items.length<" + str(_MAX_SONGS) + ";i++){"
+    "var items=[];var total=0;"
+    "for(var i=0;i<rows.length&&items.length<" + str(MAX_PLAYLIST_SONGS + 1) + ";i++){"
     "var r=rows[i];"
+    "if(container!==root&&!container.contains(r))continue;"
     "var rect=r.getBoundingClientRect();"
     "if(rect.width<40||rect.height<16)continue;"
     "var t=r.querySelector('[data-testid*=\"title\" i],[data-testid*=\"name\" i],[class*=\"title\" i],[class*=\"Title\" i]');"
@@ -112,29 +139,29 @@ PLAYLIST_SONGS_PROBE_JS = (
     "else{title=txt(r).slice(0,80);}}"
     "title=(title||'').slice(0,80);artist=(artist||'').slice(0,80);"
     "if(!title)continue;"
-    "var key=title+'\\u0001'+artist;"
-    "if(seen[key])continue;"
-    "seen[key]=1;"
-    "items.push({title:title,artist:artist});"
+    "var index=r.getAttribute('aria-posinset')||r.getAttribute('data-index')||r.getAttribute('aria-rowindex');"
+    "var offset=Math.round(rect.top-origin+container.scrollTop);"
+    "var position=index===null?'offset:'+offset+':'+Math.round(rect.left):'index:'+index;"
+    "var link=r.querySelector('a[href*=\"/tracks/\"],a[href*=\"/songs/\"]');"
+    "var trackId=r.getAttribute('data-track-id')||(link&&link.getAttribute('href'))||'';"
+    "var grid=r.closest('[aria-rowcount]');"
+    "var size=Number(r.getAttribute('aria-setsize')||(grid&&grid.getAttribute('aria-rowcount')));"
+    "if(Number.isSafeInteger(size)&&size>total)total=size;"
+    "items.push({title:title,artist:artist,position:position,track_id:trackId});"
     "}"
-    "return JSON.stringify({items:items});"
+    "var atEnd=container.scrollTop+container.clientHeight>=container.scrollHeight-2;"
+    "return JSON.stringify({items:items,total:total,at_end:atEnd,href:location.href});"
     "})()"
 )
 
-# Scroll the playlist page (window + any scrollable descendants) down by
-# one viewport at a time. Amazon's track list is virtualized: only the
-# rows near the viewport exist in the DOM, so a single probe sees only
-# the first screenful. The fetcher scrolls, probes, and repeats,
-# accumulating rows until scrolling stops producing new ones.
 PLAYLIST_SCROLL_JS = (
     "(function(){"
-    "var dy=Math.max(window.innerHeight||800,400);"
-    "try{window.scrollBy(0,dy);}catch(e){}"
-    "var els=document.querySelectorAll('*');"
-    "for(var i=0;i<els.length;i++){var el=els[i];"
-    "try{if(el.scrollHeight>el.clientHeight+40&&el.clientHeight>50){el.scrollTop+=el.clientHeight;}}catch(e){}}"
-    "return window.scrollY||0;})()"
+    + _topmost_rows_js()
+    + _PLAYLIST_CONTAINER_JS
+    + "container.scrollTop+=Math.max(1,Math.floor(container.clientHeight*0.75));"
+    "})()"
 )
+
 
 # Shared click helper (same event fan-out as player_bridge so React-style
 # handlers react, not only .click()).
@@ -233,10 +260,29 @@ def parse_playlist_songs_result(result: Any) -> list[dict[str, str]] | None:
         artist = item.get("artist")
         if not isinstance(title, str) or not title.strip():
             continue
-        out.append(
-            {
-                "title": title.strip(),
-                "artist": artist.strip() if isinstance(artist, str) else "",
-            }
-        )
+        song = {"title": title.strip(), "artist": artist.strip() if isinstance(artist, str) else ""}
+        for key in ("position", "track_id"):
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                song[key] = value
+        out.append(song)
     return out
+
+
+def parse_playlist_probe(result: Any) -> tuple[list[dict[str, str]], int | None, bool, str]:
+    """Decode a track snapshot and its scroll position and count metadata."""
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            result = None
+    if not isinstance(result, dict):
+        return [], None, False, ""
+    total = result.get("total")
+    href = result.get("href")
+    return (
+        parse_playlist_songs_result(result) or [],
+        total if type(total) is int and total > 0 else None,
+        result.get("at_end") is True,
+        href if isinstance(href, str) else "",
+    )
