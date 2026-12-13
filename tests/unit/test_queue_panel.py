@@ -219,3 +219,101 @@ def test_manual_queue_off_restores_scrape(qapp):
     panel.set_upcoming(["Page Song"])
     assert panel.songs() == ["Page Song"]
     assert panel.manual_queue is False
+
+
+# -- identity regression tests (structured entries, not title text) --------
+
+
+def test_same_title_different_artist_is_a_new_song(qapp):
+    panel = QueuePanel()
+    panel.on_track("Song", "Artist A")
+    panel.on_track("Song", "Artist B")  # known different artist: not a re-report
+    assert panel.songs() == ["Song — Artist A", "Song — Artist B"]
+    assert panel.list.item(1).font().bold() is True
+    assert panel.list.item(0).font().bold() is False
+
+
+def test_late_artist_upgrades_current_without_duplicating(qapp):
+    panel = QueuePanel()
+    panel.on_track("Song")
+    panel.on_track("Song", "Performer")  # artist arrives a poll later
+    assert panel.songs() == ["Song — Performer"]
+    panel.on_track("Song", "Performer")
+    assert panel.songs() == ["Song — Performer"]
+
+
+def test_staged_duplicates_are_consumed_in_order(qapp):
+    panel = QueuePanel()
+    panel.set_manual_queue(True)
+    panel.add_songs([{"title": "Repeat", "artist": "A"}, {"title": "Repeat", "artist": "A"}])
+    panel.on_track("Repeat", "A")  # page plays the first occurrence
+    assert panel.songs() == ["Repeat — A", "Repeat — A"]
+    entries = panel.entries()
+    assert [e["state"] for e in entries] == ["played", "staged"]
+    assert entries[0]["current"] is True
+    panel.on_track("Other")
+    panel.on_track("Repeat", "A")  # encore in the playlist = second occurrence
+    entries = panel.entries()
+    assert [e["state"] for e in entries] == ["played", "played", "played"]
+    # the second occurrence (row 1) is consumed in place, not appended at the end
+    assert entries[1]["current"] is True
+    assert panel.songs() == ["Repeat — A", "Repeat — A", "Other"]
+
+
+def test_track_id_selects_the_matching_occurrence(qapp):
+    panel = QueuePanel()
+    panel.set_manual_queue(True)
+    panel.add_songs(
+        [
+            {"title": "Song", "artist": "A", "track_id": "t1"},
+            {"title": "Song", "artist": "A", "track_id": "t2"},
+        ]
+    )
+    panel.on_track("Song", "A", track_id="t2")
+    entries = panel.entries()
+    assert entries[0]["state"] == "staged"
+    assert entries[1]["state"] == "played" and entries[1]["current"] is True
+    assert entries[1]["track_id"] == "t2"
+
+
+def test_page_upcoming_entry_is_consumed_not_duplicated(qapp):
+    panel = QueuePanel()
+    panel.on_track("Song A")
+    panel.set_upcoming(["Song A", "Song B"])
+    panel.on_track("Song B")  # page advances into its own up-next queue
+    assert panel.songs() == ["Song A", "Song B"]
+    assert panel.list.item(1).font().bold() is True
+
+
+def test_scrape_re_report_after_rebuild_does_not_append(qapp):
+    panel = QueuePanel()
+    panel.on_track("Song", "Artist B")
+    panel.set_upcoming(["Song — Artist A", "Song — Artist B", "Next"])
+    # identical scrape again: no rebuild, no duplicate on next poll
+    panel.set_upcoming(["Song — Artist A", "Song — Artist B", "Next"])
+    panel.on_track("Song", "Artist B")
+    assert panel.songs() == ["Song — Artist A", "Song — Artist B", "Next"]
+    assert panel.list.item(1).font().bold() is True
+    assert panel.list.item(0).font().bold() is False
+
+
+def test_staged_rows_are_preview_until_played(qapp):
+    panel = QueuePanel()
+    panel.set_manual_queue(True)
+    panel.add_songs([{"title": "Preview", "artist": "A"}])
+    (entry,) = panel.entries()
+    assert entry["state"] == "staged" and entry["current"] is False
+    assert "staged preview" in panel.list.item(0).toolTip()
+    panel.on_track("Preview", "A")
+    (entry,) = panel.entries()
+    assert entry["state"] == "played" and entry["current"] is True
+
+
+def test_entries_have_stable_unique_uids_across_scrape(qapp):
+    panel = QueuePanel()
+    panel.on_track("Song A")
+    uid_before = panel.entries()[0]["uid"]
+    panel.set_upcoming(["Song A", "Song B"])
+    uids = [e["uid"] for e in panel.entries()]
+    assert uids[0] == uid_before  # current entry keeps its identity
+    assert len(set(uids)) == len(uids)

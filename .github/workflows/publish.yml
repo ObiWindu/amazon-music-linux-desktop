@@ -35,8 +35,8 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^v0\.0\.[0-9]+$ ]]; then
-            echo "Expected an automatic tag in the form v0.0.RUN_NUMBER" >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected an automatic tag in the form vMAJOR.MINOR.PATCH" >&2
             exit 1
           fi
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --paginate --jq '.[].ref')

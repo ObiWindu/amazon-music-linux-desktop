@@ -269,6 +269,33 @@ def parse_playlist_songs_result(result: Any) -> list[dict[str, str]] | None:
     return out
 
 
+def order_playlist_songs(songs: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Order collected songs by their scraped row position.
+
+    Scroll-batch probes append rows as they render, so arrival order is
+    *usually* playlist order — but a re-rendered virtualized list can
+    revisit rows out of order. Positions are ``index:<aria-posinset>``
+    or ``offset:<px>:<left>``; when every song carries the same kind,
+    sort numerically (index 2 before index 10 — a string sort would
+    invert them). Mixed/unparseable positions keep arrival order
+    (stable), since the two scales are not comparable.
+    """
+    parsed: list[tuple[str, int]] = []
+    for song in songs:
+        position = str(song.get("position") or "")
+        kind, _, number = position.partition(":")
+        try:
+            value = int(number.split(":", 1)[0])
+        except ValueError:
+            return list(songs)
+        if kind not in ("index", "offset"):
+            return list(songs)
+        parsed.append((kind, value))
+    if len({kind for kind, _ in parsed}) > 1:
+        return list(songs)
+    return [song for _, song in sorted(zip(parsed, songs), key=lambda pair: pair[0][1])]
+
+
 def parse_playlist_probe(result: Any) -> tuple[list[dict[str, str]], int | None, bool, str]:
     """Decode a track snapshot and its scroll position and count metadata."""
     if isinstance(result, str):

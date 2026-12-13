@@ -118,6 +118,9 @@ def test_parse_probe_result_accepts_json_string():
     )
     assert state["title"] == "Song"
     assert state["artist"] == "Performer"
+    assert state["album"] == ""
+    assert parse_probe_result({"album": "Record"})["album"] == "Record"
+    assert parse_probe_result({"album": 3})["album"] == ""
     assert state["cur"] == 30.0
     assert state["dur"] == 120.0
     assert state["paused"] is False
@@ -132,6 +135,7 @@ def test_parse_probe_result_valid():
     assert state == {
         "title": "Song",
         "artist": "",
+        "album": "",
         "cur": 30.0,
         "dur": 120.0,
         "paused": False,

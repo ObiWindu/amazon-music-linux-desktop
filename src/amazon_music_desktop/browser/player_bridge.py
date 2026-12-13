@@ -155,6 +155,7 @@ _NOW_PLAYING_TEMPLATE = (
     "return JSON.stringify({"
     "title:(md&&md.title)?md.title:document.title,"
     "artist:(md&&md.artist)?md.artist:'',"
+    "album:(md&&md.album)?md.album:'',"
     "cur:a?a.currentTime:0,"
     "dur:a?a.duration:0,"
     "paused:a?(!!a.paused):true,"
@@ -397,9 +398,11 @@ def parse_probe_result(result: Any) -> dict[str, Any] | None:
     title = result.get("title")
     volume = min(_float(result.get("vol"), 1.0), 1.0)
     artist = result.get("artist")
+    album = result.get("album")
     return {
         "title": title if isinstance(title, str) and title else "",
         "artist": artist if isinstance(artist, str) else "",
+        "album": album if isinstance(album, str) else "",
         "cur": _float(result.get("cur")),
         "dur": _float(result.get("dur")),
         "paused": bool(result.get("paused", True)),

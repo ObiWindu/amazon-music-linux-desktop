@@ -3,8 +3,12 @@ name: Build packages
 on:
   workflow_call:
     inputs:
-      version:
-        description: Optional version override for an automatic release
+      run_number:
+        description: >-
+          CI run number for automatic main builds. The package version
+          becomes <pyproject major>.<pyproject minor>.<run_number> so it
+          always sorts above the released pyproject version and below the
+          next minor release (e.g. 0.1.23 between 0.1.0 and 0.2.0).
         type: string
     outputs:
       version:
@@ -21,7 +25,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # Full history so the monotonic-version guard below can see every
+      # already-published v* tag, not just the checked-out ref.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -29,23 +37,54 @@ jobs:
         id: version
         shell: bash
         env:
-          REQUESTED_VERSION: ${{ inputs.version }}
+          REQUESTED_RUN_NUMBER: ${{ inputs.run_number }}
         run: |
           set -euo pipefail
-          if [[ -n "$REQUESTED_VERSION" ]]; then
-            if [[ ! "$REQUESTED_VERSION" =~ ^0\.0\.[0-9]+$ ]]; then
-              echo "Expected an automatic package version in the form 0.0.RUN_NUMBER" >&2
+          BASE_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          PUBLISHING=""
+          if [[ -n "$REQUESTED_RUN_NUMBER" ]]; then
+            if [[ ! "$REQUESTED_RUN_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "Expected a numeric CI run number, got: $REQUESTED_RUN_NUMBER" >&2
               exit 1
             fi
-            VERSION="$REQUESTED_VERSION"
+            # Automatic builds live on the pyproject release line with the
+            # run number as patch: 0.1.<run> for a 0.1.0 base. That sorts
+            # above 0.1.0 and below the next minor tag (0.2.0) in rpm,
+            # Debian and Arch version comparison alike. (The previous
+            # 0.0.<run> scheme sorted below 0.1.0 forever, so automatic
+            # releases were never upgrades to anyone on 0.1.0.)
+            VERSION="${BASE_VERSION%.*}.$REQUESTED_RUN_NUMBER"
+            PUBLISHING=1
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "Expected a version tag in the form vMAJOR.MINOR.PATCH" >&2
               exit 1
             fi
             VERSION="${GITHUB_REF_NAME#v}"
+            PUBLISHING=1
           else
-            VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+            VERSION="$BASE_VERSION"
+          fi
+          if [[ -n "$PUBLISHING" ]]; then
+            # Fail loud rather than publish a downgrade: the new version
+            # must exceed every already-published tag. This catches a CI
+            # run_number reset (recreated workflow) and a manual tag that
+            # does not outrank the automatic builds on its release line
+            # (cut the next minor, e.g. v0.2.0, instead of v0.1.1). A
+            # re-run of the same run keeps run_number, so an existing tag
+            # of the same name pointing at this same commit is allowed.
+            HIGHEST=$(git tag -l 'v*' | sed 's/^v//' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tail -n 1 || true)
+            if [[ -n "$HIGHEST" ]]; then
+              LOWEST=$(printf '%s\n%s\n' "$VERSION" "$HIGHEST" | sort -V | head -n 1)
+              if [[ "$LOWEST" == "$VERSION" ]]; then
+                if [[ "$VERSION" == "$HIGHEST" && "$(git rev-list -n 1 "v$VERSION" 2>/dev/null || true)" == "$GITHUB_SHA" ]]; then
+                  echo "version $VERSION already published for this commit (re-run); continuing"
+                else
+                  echo "Version $VERSION does not exceed already-published v$HIGHEST; refusing to publish a downgrade. Bump the minor in pyproject.toml / cut a higher tag." >&2
+                  exit 1
+                fi
+              fi
+            fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           python3 - "$VERSION" <<'PY'

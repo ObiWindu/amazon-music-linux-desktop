@@ -70,7 +70,11 @@ jobs:
   packaging:
     uses: ./.github/workflows/package.yml
     with:
-      version: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('0.0.{0}', github.run_number) || '' }}
+      # Automatic main builds are versioned <major>.<minor>.<run_number>
+      # from pyproject.toml (see package.yml), never 0.0.N: 0.0.N sorts
+      # below the already-tagged 0.1.0 in rpm/deb/arch ordering, so no
+      # package manager would ever treat it as an upgrade.
+      run_number: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '' }}
 
   release:
     name: Publish main build

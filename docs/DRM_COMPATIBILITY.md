@@ -11,7 +11,12 @@
   CDM under `/usr/lib64/amazon-music-desktop/WidevineCdm/` (or
   `/usr/lib/amazon-music-desktop/WidevineCdm/` on non-Fedora layouts). Such a
   build is for local use only and must not be redistributed.
-- Discovery: the app scans the system install, the engine's hardcoded
+- Discovery: the app scans the fixed system locations
+  (`/var/lib/widevine`, `/usr/lib{,64}/chromium{,-browser}`,
+  `/opt/google/chrome{,-beta}` — the `/usr/lib/chromium` root matters:
+  without it, Arch/Debian `chromium-widevine` installs were invisible
+  and selection reported no usable CDM; verified 2026-12-13 on x86_64
+  Arch, since fixed), the engine's hardcoded
   default path (read-only — on builds that ignore the flag, that file is
   the only one that can load, so selection must at least see it), the
   optional bundled directory, `~/.config/chromium`, `~/.config/google-chrome`,

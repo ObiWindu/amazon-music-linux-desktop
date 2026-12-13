@@ -95,7 +95,16 @@ def main(argv: list[str] | None = None) -> int:
         app.setWindowIcon(QIcon(str(icon_path)))
 
     profile_manager = ProfileManager()
-    profile = profile_manager.create_profile()
+    try:
+        # A scheduled site-data wipe runs inside create_profile, before
+        # the profile object exists; let it fail loudly (marker kept
+        # for retry) instead of starting signed-in after the user
+        # confirmed sign-out.
+        profile = profile_manager.create_profile()
+    except (OSError, RuntimeError) as exc:
+        log.error("could not create WebEngine profile: %s", exc)
+        print(f"amazon-music-desktop: could not create profile: {exc}", file=sys.stderr)
+        return 1
 
     window = MainWindow(config_service, profile_manager, profile)
     if single_instance_server is not None:
@@ -129,7 +138,10 @@ def main(argv: list[str] | None = None) -> int:
             cfg.window_height = window.height()
             cfg.window_x = window.x()
             cfg.window_y = window.y()
-            cfg.last_url = window.current_url()
+            # After a site-data wipe the saved session URL is pointless
+            # (and would reopen a signed-in page deep link); relaunch
+            # at the configured homepage instead.
+            cfg.last_url = None if getattr(window, "_site_data_clearing", False) else window.current_url()
             config_service.save()
         except Exception as exc:
             log.warning("config save on quit failed: %s", exc)

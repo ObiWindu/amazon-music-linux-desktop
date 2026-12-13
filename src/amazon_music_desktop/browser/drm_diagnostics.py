@@ -27,6 +27,23 @@ BUNDLED_CDM_DIRS: tuple[Path, ...] = (
     Path("/usr/lib/amazon-music-desktop/WidevineCdm"),
 )
 
+# Fixed system WidevineCdm locations per distro/browser package:
+# Fedora's widevine-installer (/var/lib/widevine), Arch/Debian Chromium
+# (/usr/lib{,64}/chromium*), and Google Chrome's /opt install. These are
+# root-owned package dirs (never a user-writable glob); every candidate
+# found under them is still ELF-arch + manifest validated before use.
+# Without /usr/lib/chromium, an installed chromium-widevine CDM was
+# invisible to selection on Debian/Arch hosts ("no usable CDM").
+SYSTEM_WIDEVINE_ROOTS: tuple[Path, ...] = (
+    WIDEVINE_CDM_DIR,
+    Path("/usr/lib/chromium/WidevineCdm"),
+    Path("/usr/lib64/chromium/WidevineCdm"),
+    Path("/usr/lib/chromium-browser/WidevineCdm"),
+    Path("/usr/lib64/chromium-browser/WidevineCdm"),
+    Path("/opt/google/chrome/WidevineCdm"),
+    Path("/opt/google/chrome-beta/WidevineCdm"),
+)
+
 # Chromium's component-updated Widevine CDM lives under
 # <profile>/WidevineCdm/<version>/_platform_specific/<platform>/.
 # Older installs (and Qt's linux_x64 workaround) use an unversioned
@@ -184,7 +201,7 @@ def _widevine_roots() -> list[Path]:
     browser lookup paths.
     """
     home = Path.home()
-    roots: list[Path] = [WIDEVINE_CDM_DIR, *BUNDLED_CDM_DIRS]
+    roots: list[Path] = [*SYSTEM_WIDEVINE_ROOTS, *BUNDLED_CDM_DIRS]
     for base in (home / ".config", home / ".local" / "share"):
         for name in _KNOWN_BROWSER_CONFIG_DIRS:
             candidate = base / name / "WidevineCdm"
@@ -582,7 +599,7 @@ def _is_managed_cdm(path: Path) -> bool:
         resolved = path.resolve()
     except OSError:
         return False
-    for root in (CDM_PATH, WIDEVINE_CDM_DIR, *BUNDLED_CDM_DIRS):
+    for root in (CDM_PATH, WIDEVINE_CDM_DIR, *SYSTEM_WIDEVINE_ROOTS, *BUNDLED_CDM_DIRS):
         try:
             root_resolved = root.resolve()
         except OSError:

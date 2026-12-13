@@ -40,6 +40,7 @@ def test_find_usable_cdm_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "nope.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     assert d.find_usable_cdm() is None
 
@@ -66,6 +67,7 @@ def test_configure_widevine_sets_env(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", cdm)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     assert d.configure_widevine() == cdm
@@ -92,6 +94,7 @@ def test_find_usable_cdm_prefers_newest_user_component(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", old)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "system" / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
 
@@ -112,6 +115,7 @@ def test_find_usable_cdm_honors_explicit_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "nope.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
 
     assert d.find_usable_cdm() == cdm
@@ -131,11 +135,37 @@ def test_find_usable_cdm_in_bundled_rpm_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "nope.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "system" / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", (bundled,))
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
 
     assert d.find_usable_cdm() == cdm
     assert d.cdm_version(cdm) == "4.10.3112.0"
+
+
+def test_find_usable_cdm_in_system_chromium_dir(tmp_path, monkeypatch):
+    # Debian/Arch chromium-widevine installs under /usr/lib/chromium;
+    # that root must be scanned or selection reports "no usable CDM"
+    # despite a valid system CDM being installed.
+    import json
+
+    import amazon_music_desktop.browser.drm_diagnostics as d
+
+    host = d._host_elf_arch() or "x86_64"
+    platform_dir = "linux_arm64" if host == "aarch64" else "linux_x64"
+    system_root = tmp_path / "usr" / "lib" / "chromium" / "WidevineCdm"
+    cdm = system_root / "_platform_specific" / platform_dir / "libwidevinecdm.so"
+    cdm.parent.mkdir(parents=True)
+    cdm.write_bytes(_elf_bytes(183 if host == "aarch64" else 62) + b"\x00" * 16)
+    (system_root / "manifest.json").write_text(json.dumps({"version": "4.10.3112.0"}))
+
+    monkeypatch.setattr(d, "CDM_PATH", tmp_path / "nope.so")
+    monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "nope" / "WidevineCdm")
+    monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", (system_root,))
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+
+    assert d.find_usable_cdm() == cdm
 
 
 def test_ensure_widevine_user_dir_updates_old_system_link(tmp_path, monkeypatch):
@@ -164,6 +194,7 @@ def test_ensure_widevine_user_dir_updates_old_system_link(tmp_path, monkeypatch)
     monkeypatch.setattr(d, "CDM_PATH", old)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "system" / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
 
@@ -208,6 +239,7 @@ def test_ensure_widevine_user_dir_updates_system_widevinecdm_link(tmp_path, monk
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "system" / "libwidevinecdm.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", system_dir)
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
 
@@ -242,6 +274,7 @@ def test_ensure_widevine_user_dir_keeps_custom_link(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "system" / "nope.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "system" / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
 
@@ -368,6 +401,7 @@ def test_cdm_inventory_lists_and_marks_selected(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", old)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
 
     inventory = d.cdm_inventory()
     by_path = {e["path"]: e for e in inventory}
@@ -386,6 +420,7 @@ def test_cdm_inventory_flags_arch_mismatch(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", wrong)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
 
     inventory = d.cdm_inventory()
     assert inventory[0]["arch_match"] is False
@@ -403,6 +438,7 @@ def test_cdm_version_comparison_distinguishes_system_and_selected(tmp_path, monk
     monkeypatch.setattr(d, "CDM_PATH", old)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
 
     comparison = d.cdm_version_comparison()
     assert comparison["system_cdm"]["version"] == "4.10.2662.3"
@@ -418,6 +454,7 @@ def test_cdm_version_comparison_without_any_cdm(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "none.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
 
     comparison = d.cdm_version_comparison()
     assert comparison["system_cdm"]["present"] is False
@@ -447,6 +484,7 @@ def test_cdm_inventory_skips_zero_size_placeholder(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", real)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "system" / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
 
     inventory = d.cdm_inventory()
     assert all(e["path"] != str(stub) for e in inventory)
@@ -475,6 +513,7 @@ def test_ensure_widevine_user_dir_writes_all_engine_lookup_names(tmp_path, monke
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "system" / "nope.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "system" / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
 
@@ -501,6 +540,7 @@ def test_configure_widevine_replaces_stale_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", cdm)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "WidevineCdm")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
     # a stale flag pointing at a deleted file must not survive startup
@@ -522,6 +562,7 @@ def _isolated_no_cdm(tmp_path, monkeypatch, machine="aarch64"):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "none.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
     return d
 
@@ -565,6 +606,7 @@ def test_explicit_cdm_override_wins_over_newer_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "none.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", f"--widevine-cdm-path={pinned}")
     # operator override is deliberate: the pinned (older but valid) build wins
@@ -717,6 +759,7 @@ def _isolated_with_engine_path(tmp_path, monkeypatch, engine_files: dict[str, by
     monkeypatch.setattr(d, "CDM_PATH", tmp_path / "none.so")
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
     return d, paths
@@ -892,6 +935,7 @@ def test_explicit_cdm_invalid_manifest_falls_back_to_discovery(tmp_path, monkeyp
     monkeypatch.setattr(d, "CDM_PATH", system)
     monkeypatch.setattr(d, "WIDEVINE_CDM_DIR", tmp_path / "widevine")
     monkeypatch.setattr(d, "BUNDLED_CDM_DIRS", ())
+    monkeypatch.setattr(d, "SYSTEM_WIDEVINE_ROOTS", ())
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     monkeypatch.setattr(d.platform, "machine", lambda: "aarch64")
     monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", f"--widevine-cdm-path={bad}")

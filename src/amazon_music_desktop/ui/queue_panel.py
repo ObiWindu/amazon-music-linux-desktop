@@ -1,27 +1,45 @@
-"""Right-side queue panel: songs only.
+"""Right-side queue panel: mirrors (never replaces) the page player.
 
-The panel shows songs, never page titles (playlists, the browser home, etc.).
-Rows come from either
-* a real page-queue scrape (``set_upcoming``) — shown when the page exposes
-  its up-next list, or
-* actual playback events (``on_track``) — songs that played this session.
+Playback authority and scope
+-----------------------------
+The Amazon page player is the only thing that actually plays audio, and
+its queue is implicit: clicking a track/playlist in the page sets the
+context the page's Next/Previous then walk. There is no page API to
+append an arbitrary track to that queue, so this panel does **not**
+claim to control playback order:
 
-One track is *current* (``_current_key``): the song the page player last
-reported. The current row is visually distinct — bold, accent-colored text,
-a tinted row background and a play-triangle icon — and the highlight moves
-when the song changes. Scrapes replace the list but never the current song,
-and re-reporting the current song only re-highlights its row instead of
-appending a duplicate. A scrape that merely repeats the same rows is a
-no-op so the panel does not flicker every poll.
+* Rows tagged ``upcoming`` mirror the page's own up-next scrape
+  (``set_upcoming``) — that is the real order the page will play.
+* Rows tagged ``staged`` are a *preview* added by the user (single-click
+  a playlist, or the playlist context seeded when playback starts on a
+  playlist page). Staged rows do not make the page play anything; a
+  staged row becomes ``played`` only when the page actually starts
+  playing that song (consuming the earliest matching staged entry).
+* The ``played`` history is what actually played this session; the
+  current played row is highlighted.
 
-The panel doubles as the app-managed *player queue*: ``add_songs`` appends
-songs without touching the current highlight (used when a playlist is
-clicked), ``clear_queue`` empties it (double-click on a playlist), and
-``on_track`` automatically appends each song as it starts playing. Once
-songs were added manually (``set_manual_queue(True)``) the page scrape no
-longer replaces the list — user-queued songs must survive the poll.
+Double-clicking a playlist is the one path that drives playback: it
+navigates the visible page to the playlist and clicks its first song,
+after which the page's own context plays the rest.
+
+Identity
+--------
+Every row carries a structured entry (uid, title, artist, track_id,
+album, state) in its ``UserRole`` data. Matching is by that identity —
+track_id when both sides have one, else title+artist — never by
+searching row text for a title. Consequences the old text matching got
+wrong, now correct:
+
+* Same title, different (known) artist = a different song: new row.
+* A repeated song in a playlist keeps separate staged rows, and
+  playback consumes them in order (earliest unconsumed first).
+* Artist metadata arriving a poll late upgrades the current row
+  instead of duplicating it; a *different* known artist does not.
 """
+
 from __future__ import annotations
+
+import json
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPolygonF
@@ -38,6 +56,8 @@ from PySide6.QtWidgets import (
 ACCENT = "#7c6af7"
 ROW_BACKGROUND = "#31324a"
 MAX_ROWS = 500
+
+_ENTRY_ROLE = Qt.ItemDataRole.UserRole
 
 
 def _play_icon() -> QIcon:
@@ -64,9 +84,32 @@ def track_label(title: str, artist: str = "") -> str:
     return f"{text} — {artist}" if artist else text
 
 
-def _row_key(text: str) -> str:
-    """Match a row back to a song title (labels may carry an artist suffix)."""
-    return (text or "").split("—")[0].strip()
+def _norm(value: str) -> str:
+    return (value or "").strip().casefold()
+
+
+def _same_song(
+    entry_title: str,
+    entry_artist: str,
+    entry_track_id: str,
+    title: str,
+    artist: str,
+    track_id: str,
+) -> bool:
+    """Identity match between a stored entry and a fresh observation.
+
+    track_id decides when both sides carry one. Otherwise title must
+    match and artists must not conflict: an artist missing on either
+    side is "unknown yet" (metadata can arrive a poll late), while two
+    different known artists are different songs even with equal titles.
+    """
+    if track_id and entry_track_id:
+        return track_id == entry_track_id
+    if _norm(title) != _norm(entry_title):
+        return False
+    if artist and entry_artist:
+        return _norm(artist) == _norm(entry_artist)
+    return True
 
 
 class QueuePanel(QFrame):
@@ -81,6 +124,10 @@ class QueuePanel(QFrame):
         header = QLabel("Queue")
         header.setObjectName("queueHeader")
         header.setStyleSheet("color: #c4b5fd; font-size: 16px; font-weight: bold;")
+        header.setToolTip(
+            "Mirrors the Amazon page player. Staged songs are a preview — "
+            "they play only when started in the page (double-click a playlist)."
+        )
         header_row.addWidget(header)
         header_row.addStretch(1)
         self.clear_btn = QPushButton("Clear")
@@ -101,54 +148,173 @@ class QueuePanel(QFrame):
         )
         self.list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         layout.addWidget(self.list, 1)
+        self._current_uid: int | None = None
+        # Kept for callers/debug that read the last current label; row
+        # identity itself is the entry uid above, never this string.
         self._current_key = ""
         self._manual = False
         self._queue_notice = ""
+        self._next_uid = 1
         self._bold = QFont()
         self._bold.setBold(True)
+        self._staged_font = QFont()
+        self._staged_font.setItalic(True)
         self._play_icon = _play_icon()
         self._row_background = QColor(ROW_BACKGROUND)
         self._accent = QColor(ACCENT)
         self._sync_note()
 
-    def on_track(self, title: str, artist: str = "") -> None:
+    # -- entry helpers -------------------------------------------------
+
+    def _entry(self, item: QListWidgetItem) -> dict | None:
+        raw = item.data(_ENTRY_ROLE)
+        if isinstance(raw, str) and raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                return None
+            return data if isinstance(data, dict) else None
+        return None
+
+    def _store_entry(self, item: QListWidgetItem, entry: dict) -> None:
+        item.setData(_ENTRY_ROLE, json.dumps(entry))
+
+    def _make_item(self, title: str, artist: str = "", track_id: str = "",
+                   album: str = "", state: str = "upcoming", position: str = "") -> QListWidgetItem:
+        label = track_label(title, artist)
+        item = QListWidgetItem(label)
+        entry = {
+            "uid": self._next_uid,
+            "title": (title or "").strip(),
+            "artist": (artist or "").strip(),
+            "track_id": track_id or "",
+            "album": album or "",
+            "state": state,
+            "position": position or "",
+        }
+        self._next_uid += 1
+        self._store_entry(item, entry)
+        item.setToolTip(
+            f"{label} (staged preview — not played yet)" if state == "staged" else label
+        )
+        if state == "staged":
+            item.setFont(QFont(self._staged_font))
+        return item
+
+    def _update_item_text(self, item: QListWidgetItem, entry: dict) -> None:
+        label = track_label(entry["title"], entry["artist"])
+        if item.text() != label:
+            item.setText(label)
+            item.setToolTip(label if entry["state"] != "staged" else f"{label} (staged preview — not played yet)")
+
+    def _current_item(self) -> QListWidgetItem | None:
+        if self._current_uid is None:
+            return None
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            entry = self._entry(item)
+            if entry is not None and entry.get("uid") == self._current_uid:
+                return item
+        return None
+
+    def _current_row_index(self) -> int | None:
+        item = self._current_item()
+        return None if item is None else self.list.row(item)
+
+    def entries(self) -> list[dict]:
+        """Structured rows: uid/title/artist/track_id/state/current/label."""
+        result = []
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            entry = self._entry(item) or {"title": item.text(), "artist": "", "track_id": "", "state": "upcoming"}
+            result.append(
+                {
+                    "uid": entry.get("uid"),
+                    "title": entry.get("title", ""),
+                    "artist": entry.get("artist", ""),
+                    "track_id": entry.get("track_id", ""),
+                    "state": entry.get("state", "upcoming"),
+                    "current": entry.get("uid") is not None and entry.get("uid") == self._current_uid,
+                    "label": item.text(),
+                }
+            )
+        return result
+
+    def _find_unplayed(self, title: str, artist: str, track_id: str) -> QListWidgetItem | None:
+        """Earliest staged/upcoming entry matching this identity, if any."""
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            entry = self._entry(item)
+            if entry is None or entry.get("state") not in ("staged", "upcoming"):
+                continue
+            if _same_song(entry.get("title", ""), entry.get("artist", ""), entry.get("track_id", ""), title, artist, track_id):
+                return item
+        return None
+
+    def _consume(self, item: QListWidgetItem, title: str, artist: str, track_id: str, album: str) -> None:
+        """Mark a staged/upcoming entry as actually playing now."""
+        entry = self._entry(item)
+        if entry is None:
+            return
+        if artist and not entry.get("artist"):
+            entry["artist"] = artist
+        if track_id and not entry.get("track_id"):
+            entry["track_id"] = track_id
+        if album and not entry.get("album"):
+            entry["album"] = album
+        entry["state"] = "played"
+        self._store_entry(item, entry)
+        self._update_item_text(item, entry)
+        self._current_uid = entry.get("uid")
+        self._current_key = item.text()
+
+    # -- playback observation ------------------------------------------
+
+    def on_track(self, title: str, artist: str = "", track_id: str = "", album: str = "") -> None:
         """Record the song the page player is on (called every poll tick).
 
-        Re-reporting the current song only re-affirms its highlight; a
-        *different* song appends a new row (an encore later in the session
-        is a distinct row, not a duplicate).
+        Re-reporting the current song only re-affirms its entry. A
+        staged/upcoming entry with this identity is consumed (that is
+        the moment a preview row becomes actual playback); anything
+        else appends a new played row — an encore is a distinct row.
         """
+        title = (title or "").strip()
+        artist = (artist or "").strip()
         label = track_label(title, artist)
         if not label:
             return
-        title_key = (title or "").strip()
-        # Same song re-observed: artist metadata can arrive a poll later
-        # (or be absent entirely), so identity matches on title against
-        # the *current* row and upgrades its label when artist appears —
-        # instead of appending a duplicate "Song" after "Song — Artist".
-        if title_key == _row_key(self._current_key) and self._current_row_index() is not None:
-            idx = self._current_row_index()
-            row = self.list.item(idx)
-            if artist and row.text() != label:
-                row.setText(label)
-                row.setToolTip(label)
-                self._current_key = label
-            self._highlight_current()
-            return
-        key = label
-        if self._manual:
-            existing = self._row_index_for(key)
-            if existing is not None:
-                # the song is already queued (its playlist was queued):
-                # move the now-playing highlight to that row instead of
-                # appending a duplicate
-                self._current_key = self.list.item(existing).text()
+        current = self._current_item()
+        if current is not None:
+            entry = self._entry(current)
+            if entry is not None and _same_song(
+                entry.get("title", ""), entry.get("artist", ""), entry.get("track_id", ""), title, artist, track_id
+            ):
+                # Same song re-observed: adopt artist/track_id/album
+                # that arrived late, never append a duplicate row.
+                changed = False
+                if artist and entry.get("artist") != artist:
+                    entry["artist"], changed = artist, True
+                if track_id and entry.get("track_id") != track_id:
+                    entry["track_id"], changed = track_id, True
+                if album and entry.get("album") != album:
+                    entry["album"], changed = album, True
+                if changed:
+                    self._store_entry(current, entry)
+                    self._update_item_text(current, entry)
+                    self._current_key = current.text()
                 self._highlight_current()
                 return
-        self._current_key = key
-        item = QListWidgetItem(label)
-        item.setToolTip(label)
+        pending = self._find_unplayed(title, artist, track_id)
+        if pending is not None:
+            self._consume(pending, title, artist, track_id, album)
+            self._highlight_current()
+            self._sync_note()
+            return
+        item = self._make_item(title, artist, track_id, album, state="played")
         self.list.addItem(item)
+        created = self._entry(item)  # just stored by _make_item
+        self._current_uid = created.get("uid") if created is not None else None
+        self._current_key = label
         self._trim_rows()
         self._highlight_current()
         self.list.scrollToBottom()
@@ -170,11 +336,12 @@ class QueuePanel(QFrame):
         self.on_track(title, artist)
 
     def set_manual_queue(self, manual: bool) -> None:
-        """Switch between page-scrape mode and user-managed queue mode.
+        """Switch between page-scrape mode and staged-preview mode.
 
-        In manual mode the page's up-next scrape (``set_upcoming``) is a
-        no-op so songs the user queued (e.g. from a playlist click) are
-        never wiped by the poll.
+        In staged (manual) mode the page's up-next scrape
+        (``set_upcoming``) is a no-op so preview rows are never wiped
+        by the poll. Staged rows remain a preview until the page
+        actually plays them — see the module docstring.
         """
         self._manual = bool(manual)
 
@@ -183,33 +350,34 @@ class QueuePanel(QFrame):
         return self._manual
 
     def add_songs(self, songs) -> int:
-        """Append songs to the player queue (e.g. all songs of a playlist).
+        """Append songs as *staged* preview rows (e.g. a clicked playlist).
 
         Accepts labels (str), ``(title, artist)`` pairs, or
-        ``{"title": ..., "artist": ...}`` dicts. Rows are appended as
-        upcoming entries: the current-song highlight is re-affirmed but no
-        row is treated as playing. Repeated songs occupy separate rows.
-        Returns the number of tracks accepted within the queue limit.
+        ``{"title", "artist", "track_id", "position"}`` dicts. Each
+        occurrence gets its own entry — a song repeated in a playlist
+        occupies repeated rows, consumed in order as the page plays
+        them. Staged rows never move the current highlight by
+        themselves. Returns the number of tracks accepted.
         """
         added = 0
         for song in songs:
-            title, artist = "", ""
+            title = artist = track_id = album = position = ""
             if isinstance(song, dict):
                 title = str(song.get("title") or "")
                 artist = str(song.get("artist") or "")
+                track_id = str(song.get("track_id") or "")
+                album = str(song.get("album") or "")
+                position = str(song.get("position") or "")
             elif isinstance(song, (tuple, list)):
                 parts = list(song) + ["", ""]
                 title, artist = str(parts[0] or ""), str(parts[1] or "")
             else:
                 title = str(song or "")
-            label = track_label(title, artist)
+            if not track_label(title, artist):
+                continue
             if self.list.count() >= MAX_ROWS:
                 break
-            if not label:
-                continue
-            item = QListWidgetItem(label)
-            item.setToolTip(label)
-            self.list.addItem(item)
+            self.list.addItem(self._make_item(title, artist, track_id, album, state="staged", position=position))
             added += 1
         if added:
             self._highlight_current()
@@ -217,39 +385,23 @@ class QueuePanel(QFrame):
             self._sync_note()
         return added
 
-    def _row_index_for(self, key: str) -> int | None:
-        """List index of the row matching *key* (exact label, else title)."""
-        if not key:
-            return None
-        for index in range(self.list.count()):
-            if self.list.item(index).text() == key:
-                return index
-        title_key = _row_key(key)
-        for index in range(self.list.count()):
-            if _row_key(self.list.item(index).text()) == title_key:
-                return index
-        return None
-
-    def _current_row_index(self) -> int | None:
-        """List index of the now-playing row, or None when not displayed."""
-        return self._row_index_for(self._current_key)
-
     def _highlight_current(self) -> QListWidgetItem | None:
-        """Mark the now-playing row — bold, accent-colored text, tinted row
-        background and a play icon — and reset every other row. Never
-        scrolls: callers decide (re-highlighting every poll tick must not
-        yank the user's scroll position)."""
-        current = self._current_row_index()
-        target = None if current is None else self.list.item(current)
+        """Mark the current entry — bold, accent-colored text, tinted row
+        background and a play icon — and reset every other row (staged
+        rows keep their italic preview styling). Never scrolls."""
+        current_uid = self._current_uid
+        target = None
         for index in range(self.list.count()):
             row = self.list.item(index)
-            if current is not None and index == current:
+            entry = self._entry(row)
+            if current_uid is not None and entry is not None and entry.get("uid") == current_uid:
+                target = row
                 row.setFont(self._bold)
                 row.setForeground(self._accent)
                 row.setBackground(self._row_background)
                 row.setIcon(self._play_icon)
             else:
-                row.setFont(QFont())
+                row.setFont(QFont(self._staged_font) if entry and entry.get("state") == "staged" else QFont())
                 row.setData(Qt.ItemDataRole.ForegroundRole, None)
                 row.setData(Qt.ItemDataRole.BackgroundRole, None)
                 row.setIcon(QIcon())
@@ -276,30 +428,62 @@ class QueuePanel(QFrame):
         """Replace the contents with the page's *real* up-next queue.
 
         An empty scrape keeps history. An identical scrape is a no-op
-        (only the highlight is re-applied). The current song keeps its
-        identity across rebuilds so the next poll tick highlights instead
-        of duplicating. In manual-queue mode (songs were queued by the
-        user, e.g. from a playlist) the scrape never replaces the list.
+        (only the highlight is re-applied). The current entry keeps its
+        uid across rebuilds when the scrape contains its identity, so
+        the next poll tick re-affirms it instead of duplicating it.
+        In staged (manual) mode the scrape never replaces the list.
         """
         if self._manual:
             return
         rows = [str(song).strip() for song in songs if str(song).strip()]
         if not rows:
             return  # no usable scrape; keep whatever songs were tracked
-        current = [self.list.item(index).text() for index in range(self.list.count())]
-        if current != rows:
-            self.list.clear()
-            for text in rows:
-                item = QListWidgetItem(text)
-                item.setToolTip(text)
-                self.list.addItem(item)
-            target = self._highlight_current()
-            if target is not None:
-                self.list.scrollToItem(target)
-            else:
-                self.list.scrollToTop()
-        else:
+        current_labels = [self.list.item(i).text() for i in range(self.list.count())]
+        if current_labels == rows:
             self._highlight_current()
+            self._sync_note()
+            return
+        current_entry = None
+        current_item = self._current_item()
+        current_text = current_item.text() if current_item is not None else ""
+        if current_item is not None:
+            current_entry = self._entry(current_item)
+        preserved_uid: int | None = None
+        self.list.clear()
+        for text in rows:
+            title, _, artist = text.partition("—")
+            title, artist = title.strip(), artist.strip()
+            item = self._make_item(title, artist, state="upcoming")
+            if (
+                preserved_uid is None
+                and current_entry is not None
+                and _same_song(
+                    current_entry.get("title", ""), current_entry.get("artist", ""), "", title, artist, ""
+                )
+            ):
+                entry = self._entry(item)  # just stored by _make_item
+                if entry is not None:
+                    entry["uid"] = current_entry["uid"]
+                    entry["state"] = "played"
+                    if current_entry.get("artist") and not entry.get("artist"):
+                        entry["artist"] = current_entry["artist"]
+                    # Keep the scrape's exact text: rewriting it here (e.g.
+                    # adding an artist the scrape lacks) would make the
+                    # next identical scrape look changed and rebuild.
+                    self._store_entry(item, entry)
+                    preserved_uid = entry["uid"]
+            self.list.addItem(item)
+        self._current_uid = preserved_uid
+        if preserved_uid is None and current_text:
+            # Current song not in the page queue scrape: keep its label
+            # for reference but no row is highlighted until the next
+            # observed track (which appends or consumes a row).
+            self._current_key = current_text
+        target = self._highlight_current()
+        if target is not None:
+            self.list.scrollToItem(target)
+        else:
+            self.list.scrollToTop()
         self._sync_note()
 
     def songs(self) -> list[str]:
@@ -311,9 +495,10 @@ class QueuePanel(QFrame):
     def clear_history(self) -> None:
         self._queue_notice = ""
         self.list.clear()
+        self._current_uid = None
         self._current_key = ""
         self._sync_note()
 
     def clear_queue(self) -> None:
-        """Empty the player queue (double-click on a playlist clears it)."""
+        """Empty the panel (double-click on a playlist clears it)."""
         self.clear_history()

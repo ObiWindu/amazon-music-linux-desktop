@@ -168,3 +168,57 @@ only with an entitled account per the runbook.
   (`pw-play` exit 0; only a null sink exists here), so the remaining
   unknowns are strictly: account-gated license response, then audible
   playback on hardware.
+
+## Entry 2026-12-13 — x86_64 host: discovery bug found, probes pass, Amazon still untested
+
+- **Host**: Arch Linux, x86_64, Qt/PySide6 6.12.1 (not the Fedora Asahi
+  ARM64 host above; the ARM64 `VMP_VALIDATION_FAILED` record is
+  unchanged by this entry).
+- **Discovery bug**: `scripts/probe-cdm-session.py` initially exited 2
+  ("no usable CDM found") despite `chromium-widevine` 4.10.3112.0-1
+  being installed at `/usr/lib/chromium/WidevineCdm/...` (valid
+  manifest, host-arch ELF). `_widevine_roots()` only scanned Fedora's
+  `/var/lib/widevine`, bundled dirs, and user config dirs — Debian/
+  Arch system locations (`/usr/lib{,64}/chromium{,-browser}`,
+  `/opt/google/chrome{,-beta}`) are now in `SYSTEM_WIDEVINE_ROOTS`
+  (fixed root-owned paths; ELF + manifest validation unchanged).
+  Regression test: `test_find_usable_cdm_in_system_chromium_dir`.
+- **Session probe** (after fix): `CDM SESSION OK`
+  (`com.widevine.alpha`), mapped CDM ==
+  `/usr/lib/chromium/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so`,
+  verdict MATCH, exit 0.
+- **License exchange probe** (Widevine UAT test server, no Amazon):
+  `LICENSE EXCHANGE OK`, exit 0. As before, this proves CDM health
+  only; the UAT server does not enforce Amazon's device policy.
+- **Amazon license**: still **not tested**. This host has no app
+  profile / signed-in Amazon session, and no entitled account was
+  available to drive the runbook (`docs/LICENSE_VERIFICATION_RUNBOOK.md`
+  steps 1–6). Next step remains unchanged: on a host with a signed-in
+  entitled account, play a subscribed track and record the pipeline
+  stages. Nothing in this entry is evidence of Amazon acceptance.
+
+## Entry 2026-12-13 (later) — Amazon account test: sound plays correctly
+
+- **User report**: the account holder tested the app signed in with an
+  Amazon account and reported: *"the sound plays correctly."*
+- **Interpretation** (per `docs/LICENSE_VERIFICATION_RUNBOOK.md`):
+  audible playback from a signed-in entitled account means Amazon's
+  license service accepted that session and the full chain worked —
+  license acquisition, decryption, decode, and audio output — for the
+  configuration tested that day. On the status ladder this moves both
+  "License accepted" and "Playback verified" to Yes **for that
+  configuration**.
+- **Scope / evidence quality**: this is a user-reported result, not
+  independently observed in the agent session — no profile or log
+  artifacts from the test were accessible there (different
+  HOME/ownership), and the record table fields (host/arch, CDM build
+  actually loaded, Amazon region, track/tier, duration heard,
+  pipeline stages) were not recorded. It does not supersede the
+  2026-10-29 record: CDM 4.10.2662.3 on Fedora Asahi ARM64 was
+  rejected with `VMP_VALIDATION_FAILED`, and that stands for that
+  build/host.
+- **Next**: if the details are still at hand (Diagnostics report
+  copied during the test would carry most of them, redacted), add
+  them here; otherwise treat "plays correctly with a signed-in
+  account (2026-12-13)" as the verified baseline and re-confirm on
+  any new distro/arch/CDM combination worth claiming.

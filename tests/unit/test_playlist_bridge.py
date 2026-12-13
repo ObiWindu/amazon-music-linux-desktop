@@ -5,6 +5,8 @@ import json
 from amazon_music_desktop.browser.playlist_bridge import (
     PLAYLIST_SONGS_PROBE_JS,
     PLAYLISTS_PROBE_JS,
+    order_playlist_songs,
+    parse_playlist_probe,
     parse_playlist_songs_result,
     parse_playlists_result,
     play_first_song_js,
@@ -95,3 +97,61 @@ def test_play_first_song_js_substitutes_dock():
 def test_playlist_scroll_js_exists():
     from amazon_music_desktop.browser.playlist_bridge import PLAYLIST_SCROLL_JS
     assert "scrollTop" in PLAYLIST_SCROLL_JS
+
+
+def test_parse_playlist_songs_preserves_identity_and_duplicates():
+    payload = {
+        "items": [
+            {"title": "Song", "artist": "A", "position": "index:1", "track_id": "/tracks/B1"},
+            {"title": "Song", "artist": "A", "position": "index:5", "track_id": "/tracks/B1"},
+            {"title": "Other", "artist": "", "position": "index:9", "track_id": ""},
+        ]
+    }
+    songs = parse_playlist_songs_result(payload)
+    # a repeated song in a playlist keeps both occurrences, each with its
+    # own position/track identity for the queue panel to consume in order
+    assert songs == [
+        {"title": "Song", "artist": "A", "position": "index:1", "track_id": "/tracks/B1"},
+        {"title": "Song", "artist": "A", "position": "index:5", "track_id": "/tracks/B1"},
+        {"title": "Other", "artist": "", "position": "index:9"},
+    ]
+
+
+def test_order_playlist_songs_sorts_index_numerically():
+    songs = [
+        {"title": "ten", "position": "index:10"},
+        {"title": "two", "position": "index:2"},
+        {"title": "one", "position": "index:1"},
+    ]
+    assert [s["title"] for s in order_playlist_songs(songs)] == ["one", "two", "ten"]
+
+
+def test_order_playlist_songs_sorts_offset_numerically():
+    songs = [
+        {"title": "b", "position": "offset:900:0"},
+        {"title": "a", "position": "offset:120:4"},
+    ]
+    assert [s["title"] for s in order_playlist_songs(songs)] == ["a", "b"]
+
+
+def test_order_playlist_songs_mixed_positions_keep_arrival_order():
+    songs = [
+        {"title": "x", "position": "index:9"},
+        {"title": "y", "position": "offset:10:0"},
+        {"title": "z"},
+    ]
+    assert [s["title"] for s in order_playlist_songs(songs)] == ["x", "y", "z"]
+
+
+def test_parse_playlist_probe_roundtrip():
+    payload = json.dumps(
+        {
+            "items": [{"title": "Song", "artist": "A", "position": "index:1", "track_id": "t1"}],
+            "total": 1,
+            "at_end": True,
+            "href": "https://music.amazon.fr/my/playlists/ABC",
+        }
+    )
+    songs, total, at_end, href = parse_playlist_probe(payload)
+    assert songs == [{"title": "Song", "artist": "A", "position": "index:1", "track_id": "t1"}]
+    assert total == 1 and at_end is True and href.endswith("/my/playlists/ABC")

@@ -30,7 +30,9 @@ def test_sidebar_exists(window):
 
 
 def test_go_home(window, qtbot):
-    with qtbot.waitSignal(window.view.loadFinished, timeout=10000):
+    # Live amazon.fr loads can take >10s under full-suite load; 30s like
+    # the fetcher viewport test below (this timed out flakily at 10s).
+    with qtbot.waitSignal(window.view.loadFinished, timeout=30000):
         window.go_home()
     assert "amazon" in window.current_url()
 
@@ -254,7 +256,8 @@ def test_fetcher_reports_playlist_limit(window, fetcher, monkeypatch):
         {"title": "A", "position": "0"}, {"title": "B", "position": "1"},
     ], "total": 735})
     assert window.queue_panel.songs() == ["A", "B"]
-    assert "2 of 735 tracks queued" in window.queue_panel.note.text()
+    assert "2 of 735 tracks queued" in window.status_label.text()
+    assert "staged preview" in window.queue_panel.note.text()
     assert window._playlist_song_cache[url].partial
 
 
@@ -311,3 +314,60 @@ def test_playlist_bridge_targets_track_scroller(qtbot):
     ))
     assert tracks > 0
     assert carousel == 0
+
+
+def _yes_to_clear(*_args, **_kwargs):
+    from PySide6.QtWidgets import QMessageBox
+
+    return QMessageBox.StandardButton.Yes
+
+
+def test_clear_site_data_schedules_wipe_and_quits_without_deleting_live_profile(window, monkeypatch):
+    # Sentinel standing in for cookies/session storage owned by the
+    # still-live profile: scheduling the wipe must not delete it here.
+    sentinel = window.profile_manager.profile_path / "Cookies"
+    sentinel.write_text("session", encoding="utf-8")
+    quits = []
+    monkeypatch.setattr("amazon_music_desktop.main_window.QMessageBox.question", _yes_to_clear)
+    monkeypatch.setattr(window._fetcher_view, "stop", lambda: None)
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setattr(QApplication, "quit", lambda _self: quits.append(True))
+    window.clear_site_data()
+    assert window.profile_manager.pending_wipe() is True
+    assert sentinel.read_text(encoding="utf-8") == "session"  # erased next start, not now
+    assert window._site_data_clearing is True
+    assert window._np_timer.isActive() is False
+    assert quits == [True]
+
+
+def test_clear_site_data_failure_keeps_app_running(window, monkeypatch):
+    def fail():
+        raise OSError("read-only profile dir")
+
+    monkeypatch.setattr("amazon_music_desktop.main_window.QMessageBox.question", _yes_to_clear)
+    monkeypatch.setattr(window.profile_manager, "request_wipe", fail)
+    window.clear_site_data()
+    # No half-broken state: poll timer still runs, still signed in.
+    assert window._site_data_clearing is False
+    assert window._np_timer.isActive() is True
+    assert "NOT cleared" in window.status_label.text()
+
+
+def test_single_click_playlist_is_staged_preview_not_playback(window, monkeypatch):
+    window._set_playlists([{"name": "Mix", "href": "https://music.amazon.fr/my/playlists/ABC"}])
+    item = window.playlist_list.item(0)
+    monkeypatch.setattr(
+        window,
+        "_fetch_playlist_songs",
+        lambda href, cb: cb(PlaylistResult([{"title": "S1", "artist": "A1"}])),
+    )
+    window._on_playlist_clicked(item)
+    (entry,) = window.queue_panel.entries()
+    assert entry["state"] == "staged" and entry["current"] is False
+    assert "staged preview" in window.queue_panel.note.text()
+    # and it becomes actual playback only when the page plays it
+    window.queue_panel.on_track("S1", "A1")
+    (entry,) = window.queue_panel.entries()
+    assert entry["state"] == "played" and entry["current"] is True
+    assert window.queue_panel.songs() == ["S1 — A1"]

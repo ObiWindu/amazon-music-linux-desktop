@@ -85,12 +85,25 @@ def test_main_release_uses_ci_run_number_and_waits_for_checks():
     ci = _read(".github/workflows/ci.yml")
     package = _read(".github/workflows/package.yml")
     publish = _read(".github/workflows/publish.yml")
-    assert "format('0.0.{0}', github.run_number)" in ci
+    # Automatic builds are <pyproject major>.<minor>.<run_number> (0.1.N for
+    # the 0.1.0 line): above 0.1.0, below the next minor tag. The old
+    # 0.0.N scheme sorted below 0.1.0 in every package manager, so
+    # automatic releases were never upgrades.
+    assert "github.run_number" in ci and "run_number:" in ci
+    assert "format('0.0." not in ci and r"^v0\.0\." not in publish
     job = ci.split("  release:", 1)[1]
     assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in job
     assert "needs: [lint-and-unit, integration, packaging]" in job
     assert "contents: write" in job and "uses: ./.github/workflows/publish.yml" in job
     assert 'tag: v${{ needs.packaging.outputs.version }}' in job
-    assert "REQUESTED_VERSION: ${{ inputs.version }}" in package
+    assert "REQUESTED_RUN_NUMBER: ${{ inputs.run_number }}" in package
+    assert '"${BASE_VERSION%.*}.$REQUESTED_RUN_NUMBER"' in package
+    # Monotonic guard: a publishing build (automatic or tagged) that does
+    # not exceed every already-published v* tag fails instead of shipping
+    # a downgrade (run_number reset, patch tag below automatic builds).
+    assert "fetch-depth: 0" in package
+    assert "does not exceed already-published" in package
+    assert "sort -V" in package
+    assert r"^v[0-9]+\.[0-9]+\.[0-9]+$" in publish
     assert '-f sha="$GITHUB_SHA"' in publish
     assert '[[ "$tagged_sha" != "$GITHUB_SHA" ]]' in publish

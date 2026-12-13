@@ -9,8 +9,8 @@ A native desktop application for Amazon Music on Linux, built with Python 3, PyS
 - Regional homepage selection (France, US, UK, Germany) with persisted preference.
 - Amazon Music-like shell: left sidebar (Home, Search, Library, Playlists, Favorites), embedded settings page, bottom player/status bar.
 - Purple theme throughout: the native player bar (vector transport icons, seek/time bar, volume) and the sidebar chrome are drawn in one purple palette (`#7c6af7` accent family) — no colorful emoji.
-- Playlists in the sidebar: the **Playlists** button fetches your Amazon Music playlists and lists them below the button. Single-click a playlist to append all its songs to the player queue; double-click to clear the queue, add the playlist's songs and start playing the first song.
-- Player queue: each song is automatically added to the queue as it starts playing; queued playlists stay put (the page's up-next scrape no longer overwrites a user-managed queue).
+- Playlists in the sidebar: the **Playlists** button fetches your Amazon Music playlists and lists them below the button. Single-click a playlist to stage its songs as a preview in the queue panel; double-click to clear the panel, stage the playlist and start playing it through the Amazon page (the page then plays its own queue in order). The Amazon page player is the playback authority — the panel mirrors it and does not itself enqueue tracks with the page.
+- Player queue: mirrors actual playback — the page's own up-next scrape when the page exposes it, plus each song as the page actually starts playing it (staged preview rows are consumed in order when the page plays them, duplicates included). The panel never overwrites staged rows with the scrape.
 - Widevine DRM diagnostics and automatic user-level CDM directory setup.
 - Playback monitor: normalized playback state from browser media events (not just DOM polling), with stall/error detection and a playback pipeline diagnostic model.
 - Settings → Playback diagnostics: run diagnostics, copy a redacted report, open troubleshooting documentation.
@@ -29,13 +29,20 @@ A native desktop application for Amazon Music on Linux, built with Python 3, PyS
 |---|---|
 | CDM detected | Yes — system (4.10.2662.3) and component-updated (4.10.3112.0) ARM64 builds; architecture-validated |
 | CDM initialized | **Yes (as of 2026-11-03)** — headless EME probe creates MediaKeys + MediaKeySession with the 4.10.3112.0 ARM64 build loaded through the engine's user-level lookup path (`/proc` maps confirm our helpers hold exactly that binary); the distro stub path remains a 0-byte placeholder and the flag is still ignored on this build |
-| License accepted | No — 4.10.2662.3 was rejected by Amazon (`VMP_VALIDATION_FAILED`, HTTP 400) on 2026-10-29 when a CDM loaded; currently no license request can be sent at all |
-| Playback verified | No — protected playback has not been successfully tested on any configuration yet |
+| License accepted | **Yes (user-reported 2026-12-13)** — tested with a signed-in Amazon account: sound plays correctly, i.e. Amazon's license service accepted that session. Historical record unchanged: 4.10.2662.3 (ARM64) was rejected (`VMP_VALIDATION_FAILED`, HTTP 400) on 2026-10-29 on the Fedora Asahi host |
+| Playback verified | **Yes (user-reported 2026-12-13)** — audible playback confirmed by the account holder. Test-configuration details (host, CDM build, track/tier) were not recorded; see the timeline entry for scope |
+
+2026-12-13 (x86_64 Arch host): after fixing CDM discovery to scan
+`/usr/lib/chromium/WidevineCdm` (Debian/Arch system location), the
+no-account probes pass with CDM 4.10.3112.0 — session probe
+`CDM SESSION OK` / verdict `MATCH`, and the Widevine UAT test-server
+license exchange `LICENSE EXCHANGE OK`. Later the same day the account
+holder tested with a signed-in Amazon account and reported that the
+sound plays correctly — the first end-to-end Amazon playback success
+for this project (see `docs/LICENSE_VERIFICATION_RUNBOOK.md` and the
+timeline entry).
 
 Details and the full failure timeline: `evidence/PLAYBACK_FAILURE_TIMELINE.md`.
-If Amazon rejects the newer build too, that is a device-eligibility
-limitation of this environment and will be documented here rather than
-worked around.
 
 ## Requirements
 
@@ -61,10 +68,19 @@ On first launch, the app creates or updates `~/.config/chromium/WidevineCdm` and
 
 ## Installation
 
+Releases are published on GitHub. Automatic main-branch releases are
+versioned `0.1.<run_number>` (e.g. `0.1.23-1`), which sorts above
+`0.1.0` and below the next minor release in RPM, Debian, and Arch
+ordering — so a downloaded release always installs as an upgrade over
+`0.1.0` (and over the old broken `0.0.x` automatic builds, which sorted
+below `0.1.0` and could never upgrade). There is no package repository
+yet: to upgrade, download the newest release asset and reinstall it.
+
 ### Fedora (RPM)
 
 ```bash
-sudo dnf install ./amazon-music-desktop-0.1.0-1.fc44.noarch.rpm
+gh release download --pattern '*.rpm'   # or download from the Releases page
+sudo dnf install ./amazon-music-desktop-*.rpm
 ```
 
 Then launch from the application menu or run `amazon-music-desktop`.
@@ -72,17 +88,27 @@ Then launch from the application menu or run `amazon-music-desktop`.
 ### Debian / Ubuntu
 
 ```bash
+gh release download --pattern '*.deb'   # or download from the Releases page
+sudo apt install ./amazon-music-desktop_*_all.deb
+```
+
+Or build locally:
+
+```bash
 cd packaging/debian
 dpkg-buildpackage -us -uc -b
-sudo apt install ../amazon-music-desktop_0.1.0-1_all.deb
+sudo apt install ../amazon-music-desktop_*_all.deb
 ```
 
 ### Arch Linux
 
 ```bash
-cd packaging/arch
-makepkg -si
+gh release download --pattern '*.pkg.tar.zst'   # or download from the Releases page
+sudo pacman -U amazon-music-desktop-*.pkg.tar.zst
 ```
+
+Or build locally with `makepkg -si` in `packaging/arch` (see
+`packaging/arch/README.md` for creating the source tarball first).
 
 ### From source
 
@@ -100,10 +126,10 @@ Or use the helper:
 
 1. Launch the application.
 2. Sign in through Amazon's own login flow (no credentials are collected by the app).
-3. Use the sidebar to navigate Home, Search, Library, Playlists, and Favorites. Clicking **Playlists** opens your playlists page and lists your playlists below the button: single-click a playlist to add all its songs to the queue panel on the right, double-click to clear the queue, add the playlist and start playing its first song.
+3. Use the sidebar to navigate Home, Search, Library, Playlists, and Favorites. Clicking **Playlists** opens your playlists page and lists your playlists below the button: single-click a playlist to stage its songs as a preview in the queue panel on the right (the Amazon page still controls playback), double-click to clear the panel, stage the playlist and start playing it through the page.
 4. Open **Settings** (sidebar) to change region, homepage, window size, tray, etc.
 5. Use **Diagnostics** to inspect system, browser, Widevine, and playback-pipeline status (also under **Settings → Playback diagnostics**, with report copy and troubleshooting links).
-6. **Clear site data** from the File menu to sign out.
+6. **Clear site data** from the File menu to sign out: the app quits and erases the saved profile/cache before the next launch (the wipe marker is consumed before any WebEngine profile is created, so sign-out cannot be resurrected by a live profile flushing on exit).
 
 ## Keyboard shortcuts
 
@@ -197,8 +223,8 @@ See `docs/SECURITY.md`. Highlights:
 - The app now discovers and selects the newest manifest-valid CDM across the system package and user-level Chromium component directories (`~/.config/<app>/WidevineCdm/<version>/_platform_specific/linux_arm64/`). On this host, 4.10.3112.0 is selected instead of 4.10.2662.3; Diagnostics reports the selected version plus a Selection vs loaded verdict. Note: on Fedora's engine build the selection is not honored (engine tries its own stub path), so since 2026-10-31 playback fails at CDM load, before any license request — the earlier `VMP_VALIDATION_FAILED` record dates from when a CDM loaded.
 - The Amazon web player bar is never shown: the web view is docked so its bottom strip (where the page's player bar renders) is outside the visible window. The page player itself is left completely untouched — no CSS, DOM, or layout modification — because touching it correlated with playback teardowns. The native bottom bar is the only visible player surface.
 - The native player bar (`src/amazon_music_desktop/ui/player_bar.py`) is fully functional and locale-independent: play/pause toggles the page media element directly; next/previous/shuffle/repeat click the page's transport buttons via known data-testid/aria-label patterns (fr, en) with a geometry fallback that addresses the [shuffle prev play next repeat] cluster inside Amazon's docked bar strip by x position. Every button is a monochrome vector icon painted in the purple theme palette (hover fill, press "pop", checked halo + accent ring, pulsing ring while playing) — the whole bar including the seek/time bar and volume slider blends with the sidebar chrome; the bar also mirrors title, elapsed/total time and volume, and supports click-to-seek, volume/mute and media-key shortcuts (Media Play/Pause/Next/Previous).
-- The song queue lives in a panel on the **right** (`src/amazon_music_desktop/ui/queue_panel.py`) and shows songs only. Song identity comes from `navigator.mediaSession.metadata` (falling back to the page title) — playlist names and other page titles are never listed; a song counts as soon as the page player has *loaded* it (duration known, playing or paused), so the panel is never empty during a session and each next playing song is automatically appended. A read-only best-effort scrape of the page's own up-next rows replaces the feed while the queue is page-managed; once you queue songs yourself (playlist click) the panel switches to manual mode and the scrape no longer overwrites them. A "No songs yet — press play" note is shown while the list is empty.
-- The **Playlists** sidebar button fetches your playlists (read-only DOM scrape, `src/amazon_music_desktop/browser/playlist_bridge.py`) and lists them below the button. Single-click appends all of a playlist's songs to the queue — fetched through a hidden offscreen page so the currently playing page is never navigated away. Double-click clears the queue, adds the playlist's songs, navigates the visible page to the playlist and clicks its first song so playback starts. Playlist scraping is best-effort against Amazon's DOM (several selector conventions are tried); when the page exposes nothing, the list stays empty and nothing is queued.
+- The queue panel on the **right** (`src/amazon_music_desktop/ui/queue_panel.py`) **mirrors** the Amazon page player; it does not control playback order (the page's queue is implicit — set by clicking in the page — and there is no page API to append tracks to it, so Next/Previous always walk the page's queue). Every row is a structured entry (title/artist/track-id/state) with a stable identity: rows are tagged `upcoming` (the page's own up-next scrape), `staged` (a user playlist preview), or `played` (actually started by the page). A staged row becomes `played` only when the page plays that song, consuming the earliest matching staged occurrence — repeated songs and same-title/different-artist songs keep distinct rows. Same title with a different known artist is a different song; artist metadata arriving late upgrades the current row instead of duplicating it. A "No songs yet — press play" note is shown while the list is empty.
+- The **Playlists** sidebar button fetches your playlists (read-only DOM scrape, `src/amazon_music_desktop/browser/playlist_bridge.py`) and lists them below the button. Single-click *stages* all of a playlist's songs as a preview in the panel — fetched through a hidden offscreen page so the currently playing page is never navigated away, and deliberately not enqueued with the page (Next keeps following the page). Double-click clears the panel, stages the playlist, navigates the visible page to it and clicks its first song, so the page's own playlist context plays the rest in order. Playlist scraping is best-effort against Amazon's DOM (several selector conventions are tried); when the page exposes nothing, the list stays empty and nothing is staged.
 - Actual protected playback requires a valid Amazon account and subscription.
 - See `docs/DRM_COMPATIBILITY.md` and `evidence/DRM_REPORT.md`.
 

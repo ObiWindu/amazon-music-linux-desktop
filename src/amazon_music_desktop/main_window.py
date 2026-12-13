@@ -45,6 +45,7 @@ from .browser.playlist_bridge import (
     PLAYLIST_SCROLL_JS,
     PLAYLIST_SONGS_PROBE_JS,
     PLAYLISTS_PROBE_JS,
+    order_playlist_songs,
     parse_playlist_probe,
     parse_playlists_result,
     play_first_song_js,
@@ -213,6 +214,7 @@ class MainWindow(QMainWindow):
         self._pending_play_href = ""
         self._play_first_armed = False
         self._play_first_done = False
+        self._site_data_clearing = False
         self._renderer_crashes: list[float] = []
 
         # playback observability (remediation spec 3): the monitor normalizes
@@ -558,11 +560,25 @@ class MainWindow(QMainWindow):
             if self.current_url() == url and url not in self._queued_playlist_urls:
                 if result.songs and not self.queue_panel.manual_queue:
                     self.queue_panel.clear_queue()
+                # Playback started on this playlist page, so the page's
+                # own context will play these songs in this order: the
+                # staged rows represent the actual page queue and are
+                # consumed one by one as each song starts playing.
                 self._queue_playlist_songs(name, result, url)
+                if result.songs:
+                    self.queue_panel.set_queue_notice("Amazon page playlist — follows page playback")
 
         self._fetch_playlist_songs(url, seed_queue)
 
     def _queue_playlist_songs(self, name: str, result: PlaylistResult, href: str = "") -> None:
+        """Stage a single-clicked playlist as a *preview* in the panel.
+
+        This does not enqueue anything with the page player: Amazon's
+        page queue is implicit (set by clicking in the page), so Next
+        keeps following whatever the page is playing. Staged rows turn
+        into played rows only if/when the page actually plays them.
+        Double-click is the path that drives page playback.
+        """
         if not result.songs:
             self.status_label.setText(f"No songs found for {name}")
             return
@@ -571,9 +587,11 @@ class MainWindow(QMainWindow):
         if added and href:
             self._queued_playlist_urls.add(href)
         summary = result.queue_summary(added)
-        if result.partial or added < len(result.songs):
-            self.queue_panel.set_queue_notice(f"{name}: {summary}")
-        self.status_label.setText(f"{name}: {summary}")
+        self.queue_panel.set_queue_notice(
+            f"{name}: staged preview — page controls playback "
+            "(double-click the playlist to play it)"
+        )
+        self.status_label.setText(f"{name}: {summary} (staged preview)")
 
     def _play_playlist(self, name: str, href: str, result: PlaylistResult) -> None:
         self.queue_panel.set_manual_queue(True)
@@ -583,8 +601,10 @@ class MainWindow(QMainWindow):
         if added:
             self._queued_playlist_urls.add(href)
         summary = result.queue_summary(added)
-        if result.partial or added < len(result.songs):
-            self.queue_panel.set_queue_notice(f"{name}: {summary}")
+        # Unlike a single click, this path drives the visible page to
+        # the playlist and clicks its first song below, so these rows
+        # are the page's actual playback context (consumed as played).
+        self.queue_panel.set_queue_notice(f"{name}: playing via the Amazon page queue")
         self.status_label.setText(f"Playing {name} ({summary})")
         # Playback authority stays the visible page: navigate it to the
         # playlist (soft, so a playing song is not interrupted), then click
@@ -688,7 +708,7 @@ class MainWindow(QMainWindow):
             return
         count = len(request.songs)
         result = PlaylistResult(
-            list(request.songs.values())[:MAX_PLAYLIST_SONGS],
+            order_playlist_songs(list(request.songs.values()))[:MAX_PLAYLIST_SONGS],
             max(request.total, count) if request.total is not None else (count if complete else None),
             not complete or count > MAX_PLAYLIST_SONGS,
         )
@@ -708,7 +728,7 @@ class MainWindow(QMainWindow):
 
     def _try_play_first_song(self) -> None:
         """Click the first song of a double-clicked playlist (retried by timers)."""
-        if not self._play_first_armed or self._play_first_done:
+        if self._site_data_clearing or not self._play_first_armed or self._play_first_done:
             return
         url = self.current_url()
         if self._pending_play_href and not url.startswith(self._pending_play_href.split("?")[0]):
@@ -906,37 +926,51 @@ class MainWindow(QMainWindow):
         self._nav("home")
 
     def clear_site_data(self):
+        """Sign out by scheduling a wipe for the next startup, then quit.
+
+        The profile/cache directories are NOT deleted here: a live
+        QWebEngineProfile still owns that storage and would race the
+        deletion or flush saved state back on exit. ProfileManager
+        erases them on the next launch, before any profile exists
+        (see browser/profile.py). If scheduling the wipe fails, the
+        app stays fully usable — timers keep running and no quit
+        happens — rather than being left half-broken.
+        """
+        if self._site_data_clearing:
+            return
         reply = QMessageBox.question(
             self,
             "Clear site data",
-            "This will sign you out and restart the app. Continue?",
+            "This will sign you out. The app will quit now, and the saved "
+            "site data will be erased before the next launch. Continue?",
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
-            import shutil as _sh
-
-            # Stop producing work against the profile, unload the page, then
-            # delete — deleting a live WebEngine profile's storage from
-            # underneath it corrupts state. The app quits right after.
-            self._np_timer.stop()
-            try:
-                self.view.setUrl(QUrl("about:blank"))
-            except Exception:
-                pass
-            for sub in ("profile", "cache"):
-                p = self.profile_manager.profile_dir / sub
-                if p.exists():
-                    _sh.rmtree(p, ignore_errors=True)
-            self.profile_manager.ensure_dirs()
-        except Exception as exc:
-            log.error("clear site data failed: %s", exc)
+            self.profile_manager.request_wipe()
+        except OSError as exc:
+            log.error("clear site data failed: could not schedule wipe: %s", exc)
+            self.status_label.setText("Site data NOT cleared — still signed in")
             return
+        self._site_data_clearing = True
+        self._np_timer.stop()
+        # Abort in-flight work against the profile so no pending probe
+        # or fetch callback acts during shutdown. Callbacks that are
+        # already queued check _fetch_pending / this flag and bail out.
+        self._fetch_pending = None
+        self._fetch_queue.clear()
+        self._play_first_armed = False
+        try:
+            self._fetcher_view.stop()
+        except Exception:
+            pass
         app = QApplication.instance()
         if app is not None:
             app.quit()
 
     def _poll_now_playing(self):
+        if self._site_data_clearing:
+            return
         # Read-only probe of the page player state. The page DOM is never
         # modified from here (see _BrowserHost for player-bar suppression).
         # The media-event monitor is the primary state source; this probe
@@ -1010,7 +1044,7 @@ class MainWindow(QMainWindow):
             # other page-title junk never reach the queue panel. A song that
             # merely *loaded* (paused or not) counts — so the next playing
             # song is automatically added to the player queue as it starts.
-            self.queue_panel.on_track(title, artist)
+            self.queue_panel.on_track(title, artist, album=str(state.get("album") or ""))
         track_key = (title, artist)
         # Artist metadata can arrive a poll after the title (or be absent):
         # same title with a missing/newly-known artist is the same track —
