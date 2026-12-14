@@ -121,6 +121,67 @@ def test_settings_categories_and_roundtrip(qapp):
     assert cfg.queue_visible is False
 
 
+def test_queue_rows_use_two_line_delegate_but_keep_single_line_text(qapp):
+    panel = QueuePanel()
+    panel.set_manual_queue(True)
+    panel.add_songs([{"title": "Song", "artist": "Artist"}])
+    # text identity unchanged (songs()/entries() contract intact)
+    assert panel.songs() == ["Song — Artist"]
+    delegate = panel.list.itemDelegate()
+    assert delegate is not None
+    from PySide6.QtWidgets import QStyleOptionViewItem
+
+    hint = delegate.sizeHint(QStyleOptionViewItem(), panel.list.model().index(0, 0))
+    assert hint.height() >= 44  # two-line row height
+
+
+def test_queue_panel_is_resizable_not_fixed_240(qapp):
+    panel = QueuePanel()
+    assert panel.minimumWidth() == 264
+    assert panel.maximumWidth() >= 340
+
+
+def test_play_button_is_larger_and_accent_filled(qapp):
+    bar = PlayerBar()
+    assert bar.play_btn.width() == 54
+    assert bar.play_btn._accent_fill is True
+    assert bar.prev_btn.width() == 42
+
+
+def test_player_bar_steps_aside_at_narrow_width(qapp):
+    from PySide6.QtWidgets import QApplication
+
+    bar = PlayerBar()
+    bar.show()
+    bar.resize(500, 98)
+    QApplication.processEvents()
+    assert bar.volume_area.isVisible() is False
+    bar.resize(900, 98)
+    QApplication.processEvents()
+    assert bar.volume_area.isVisible() is True
+
+
+def test_settings_pages_have_headings(qapp):
+    page = SettingsPage(AppConfig.default())
+    from PySide6.QtWidgets import QLabel
+
+    texts = [w.text() for w in page.findChildren(QLabel) if w.objectName() == "settingsPageTitle"]
+    assert sorted(texts) == ["Appearance", "Browser", "Desktop Integration", "Diagnostics", "Playback"]
+
+
+def test_diagnostics_stage_list_populated(qapp):
+    from amazon_music_desktop.browser.playback_diagnostics import PlaybackDiagnostics
+    from amazon_music_desktop.ui.diagnostics_dialog import DiagnosticsDialog
+
+    diag = PlaybackDiagnostics()
+    diag.note_page_loaded(ok=True)
+    dialog = DiagnosticsDialog(None, playback_diagnostics=diag, developer_diagnostics=False)
+    assert dialog.stage_list.count() == 10
+    first = dialog.stage_list.item(0).text()
+    assert "[PASS]" in first
+    assert dialog.text.toPlainText()  # full report still present
+
+
 def test_settings_preserves_existing_control_names(qapp):
     page = SettingsPage(AppConfig.default())
     for attr in (

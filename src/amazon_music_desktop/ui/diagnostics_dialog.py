@@ -9,6 +9,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -73,9 +75,17 @@ class DiagnosticsDialog(QDialog):
         self.setWindowTitle("Diagnostics")
         self.resize(720, 520)
         layout = QVBoxLayout(self)
+        # Structured stage list first (status word + label, never colour
+        # alone); the full text report follows below it.
+        self.stage_list = QListWidget()
+        self.stage_list.setObjectName("diagnosticsStages")
+        self.stage_list.setMaximumHeight(168)
+        self.stage_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self.stage_list.setAccessibleName("Playback pipeline stages")
+        layout.addWidget(self.stage_list)
         self.text = QTextEdit()
         self.text.setReadOnly(True)
-        layout.addWidget(self.text)
+        layout.addWidget(self.text, 1)
         btns = QHBoxLayout()
         run_btn = QPushButton("Run diagnostics")
         run_btn.clicked.connect(self.run)
@@ -423,9 +433,27 @@ class DiagnosticsDialog(QDialog):
         diagnostics = self._playback_diagnostics or PlaybackDiagnostics()
         lines.append("")
         lines.append(diagnostics.to_report())
+        self._refresh_stage_list(diagnostics)
         header = self._visual_report(diagnostics, selected_cdm, comparison, observed)
         self.text.setPlainText("\n".join(header + lines))
         self._ran = True
+
+    def _refresh_stage_list(self, diagnostics) -> None:
+        from ..browser.playback_diagnostics import (
+            PLAYBACK_PIPELINE_LABELS,
+            PLAYBACK_PIPELINE_STAGES,
+        )
+
+        self.stage_list.clear()
+        for stage_name in PLAYBACK_PIPELINE_STAGES:
+            stage = diagnostics.pipeline.get(stage_name)
+            status = stage.status.value if stage is not None else "UNKNOWN"
+            word = self._status_word(status)
+            label = PLAYBACK_PIPELINE_LABELS.get(stage_name, stage_name)
+            item = QListWidgetItem(f"{word}  {label}")
+            if stage is not None and stage.error:
+                item.setToolTip(str(stage.error))
+            self.stage_list.addItem(item)
 
     def build_report(self) -> str:
         if not self._ran:

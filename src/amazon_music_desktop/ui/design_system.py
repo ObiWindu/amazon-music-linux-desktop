@@ -140,6 +140,46 @@ QListWidget::item:selected {{ background: {t.accent}; color: {t.accent_text}; }}
 QPushButton:focus, QListWidget:focus, QLineEdit:focus, QComboBox:focus {{
     outline: 1px solid {t.accent};
 }}
+/* Sidebar navigation (objectName navButton, set in main_window): flat
+   rows with an accent bar for the active item instead of a filled pill. */
+QPushButton#navButton {{
+    background: transparent; color: {dark_text}; border: none;
+    border-left: 3px solid transparent; text-align: left;
+    padding: 8px 12px; font-size: {TYPE_SCALE['body']}px;
+}}
+QPushButton#navButton:hover {{ background: #2e2847; }}
+QPushButton#navButton:checked {{
+    background: #2e2847; color: #ffffff; font-weight: bold;
+    border-left: 3px solid {t.accent};
+}}
+/* Header ghost buttons and the search-field button. */
+QPushButton#sidebarToggleButton, QPushButton#headerSettingsButton,
+QPushButton#headerQueueButton {{
+    background: transparent; color: {dark_text}; border: none;
+    padding: 6px 10px;
+}}
+QPushButton#sidebarToggleButton:hover, QPushButton#headerSettingsButton:hover,
+QPushButton#headerQueueButton:hover {{ background: #2e2847; }}
+QPushButton#headerQueueButton:checked {{ background: {t.accent}; color: #ffffff; }}
+QPushButton#headerSearchButton {{
+    background: #251f3d; color: {dark_secondary};
+    border: 1px solid {t.border}; border-radius: 8px;
+    text-align: left; padding: 7px 12px;
+}}
+QPushButton#headerSearchButton:hover {{ border-color: {t.accent}; color: {dark_text}; }}
+QListWidget#queueList::item {{ padding: 6px 8px; }}
+QListWidget#settingsCategories::item {{ padding: 8px 10px; }}
+/* Thin modern scrollbars. */
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: #3d365e; min-height: 24px; border-radius: 4px; }}
+QScrollBar::handle:vertical:hover {{ background: {t.accent}; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 0; }}
+QScrollBar::handle:horizontal {{ background: #3d365e; min-width: 24px; border-radius: 4px; }}
+QScrollBar::handle:horizontal:hover {{ background: {t.accent}; }}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: none; }}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 """
 
 

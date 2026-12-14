@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QSlider,
     QStyle,
     QStyleOptionSlider,
@@ -84,10 +85,12 @@ def clamp01(value: float) -> float:
 class TransportButton(QAbstractButton):
     """Vector transport button in theme purple: hover fill, press 'pop', play pulse."""
 
-    def __init__(self, glyph: str, tooltip: str, *, toggle: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, glyph: str, tooltip: str, *, toggle: bool = False, size: int = 42, accent_fill: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setCheckable(toggle)
-        self.setFixedSize(42, 42)
+        self.setFixedSize(size, size)
+        self._button_size = size
+        self._accent_fill = accent_fill
         self.setToolTip(tooltip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._glyph = glyph
@@ -166,7 +169,11 @@ class TransportButton(QAbstractButton):
         radius = (rect.height() / 2 - 4) * max(0.6, min(self._scale, 1.25))
         center = rect.center()
 
-        if self.isDown():
+        if self._accent_fill:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(PRESSED if self.isDown() else (QColor("#8d7bf8") if self.underMouse() else ACCENT))
+            p.drawEllipse(center, radius, radius)
+        elif self.isDown():
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(PRESSED)
             p.drawEllipse(center, radius, radius)
@@ -469,7 +476,7 @@ class PlayerBar(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("playerBar")
-        self.setFixedHeight(92)
+        self.setFixedHeight(98)
         self._vol_dragging = False
         self._vol_sent: int | None = None
         self._vol_sent_at = 0.0
@@ -510,7 +517,7 @@ class PlayerBar(QFrame):
 
         self.shuffle_btn = TransportButton("🔀", "Shuffle", toggle=True)
         self.prev_btn = TransportButton("⏮", "Previous track")
-        self.play_btn = TransportButton("▶", "Play / Pause")
+        self.play_btn = TransportButton("▶", "Play / Pause", size=54, accent_fill=True)
         self.next_btn = TransportButton("⏭", "Next track")
         self.repeat_btn = TransportButton("🔁", "Repeat", toggle=True)
         transport = QHBoxLayout()
@@ -522,10 +529,10 @@ class PlayerBar(QFrame):
         # exposes no artwork URL we may rely on), title, playback state.
         self.artwork_label = QLabel("—")
         self.artwork_label.setObjectName("artworkPlaceholder")
-        self.artwork_label.setFixedSize(48, 48)
+        self.artwork_label.setFixedSize(54, 54)
         self.artwork_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.artwork_label.setStyleSheet(
-            "background: #2e2847; color: #c4b5fd; border-radius: 8px; font-size: 16px; font-weight: bold;"
+            "background: #2e2847; color: #c4b5fd; border-radius: 10px; font-size: 17px; font-weight: bold;"
         )
         self.artwork_label.setAccessibleName("Album artwork (initials shown; artwork not exposed by the page)")
         left_text = QVBoxLayout()
@@ -533,8 +540,11 @@ class PlayerBar(QFrame):
         self.track_label = QLabel("Amazon Music")
         self.track_label.setObjectName("trackTitle")
         self.track_label.setAccessibleName("Current track")
+        # Let the text shrink/elide instead of forcing the bar wide.
+        self.track_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         left_text.addWidget(self.track_label)
         self.state_label = QLabel("")
+        self.state_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.state_label.setObjectName("playbackState")
         self.state_label.setStyleSheet("color: #b8aee6; font-size: 11px;")
         self.state_label.setAccessibleName("Playback state")
@@ -568,6 +578,7 @@ class PlayerBar(QFrame):
         self.vol_slider.setValue(100)
         self.vol_slider.setFixedWidth(110)
         volume_area = QWidget()
+        self.volume_area = volume_area
         volume_layout = QHBoxLayout(volume_area)
         volume_layout.setContentsMargins(0, 0, 0, 0)
         volume_layout.setSpacing(6)
@@ -695,6 +706,16 @@ class PlayerBar(QFrame):
             self.vol_slider.blockSignals(False)
             self._vol_sent = self.vol_slider.value()
             self.set_muted(bool(state.get("muted", self.volume_btn.isChecked())))
+
+    def resizeEvent(self, event) -> None:
+        """Step non-essential controls aside at narrow widths so the
+        transport cluster and track title never clip."""
+        super().resizeEvent(event)
+        narrow = self.width() < 640
+        if hasattr(self, "volume_area"):
+            self.volume_area.setVisible(not narrow)
+        if hasattr(self, "artwork_label"):
+            self.artwork_label.setVisible(self.width() >= 460)
 
     def set_playback_state(self, text: str) -> None:
         """Show the normalized playback state as text (never colour alone)."""

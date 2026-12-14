@@ -42,7 +42,7 @@ from __future__ import annotations
 import json
 import random
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -53,6 +53,8 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
 )
 
@@ -117,11 +119,83 @@ def _same_song(
     return True
 
 
+class _QueueDelegate(QStyledItemDelegate):
+    """Two-line queue rows: title (bold when current) over artist, with a
+    row number at the right. Item text stays the single-line label, so
+    songs()/entries() and the identity logic are unchanged; this only
+    affects painting. Falls back to default painting without an entry.
+    """
+
+    ROW_HEIGHT = 48
+
+    def __init__(self, panel, parent=None):
+        super().__init__(parent)
+        self._panel = panel
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        hint.setHeight(self.ROW_HEIGHT)
+        return hint
+
+    def paint(self, painter, option, index):
+        panel = self._panel
+        item = panel.list.item(index.row()) if panel.list is not None else None
+        entry = panel._entry(item) if item is not None else None
+        if entry is None:
+            super().paint(painter, option, index)
+            return
+        rect = option.rect
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        is_current = entry.get("uid") is not None and entry.get("uid") == panel._current_uid
+        if is_current:
+            painter.fillRect(rect, QColor("#31324a"))
+        elif option.state & QStyle.State_Selected:
+            bg = QColor(ACCENT)
+            bg.setAlpha(46)
+            painter.fillRect(rect, bg)
+        elif option.state & QStyle.State_MouseOver:
+            painter.fillRect(rect, QColor("#2e2847"))
+        # row number (muted, right-aligned)
+        painter.setFont(QFont("Sans", 9))
+        painter.setPen(QColor("#8d84b8"))
+        painter.drawText(
+            rect.adjusted(0, 0, -10, 0),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            str(index.row() + 1),
+        )
+        text_rect = rect.adjusted(26 if is_current else 10, 5, -34, -5)
+        title = str(entry.get("title") or item.text())
+        artist = str(entry.get("artist") or "")
+        title_font = QFont("Sans", 10)
+        title_font.setBold(is_current)
+        if entry.get("state") == "staged":
+            title_font.setItalic(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor(ACCENT) if is_current else QColor("#e8e4ff"))
+        metrics = painter.fontMetrics()
+        shown_title = metrics.elidedText(title, Qt.TextElideMode.ElideRight, max(10, text_rect.width()))
+        if artist:
+            painter.drawText(text_rect.x(), text_rect.y() + metrics.ascent(), shown_title)
+            sub_font = QFont("Sans", 9)
+            painter.setFont(sub_font)
+            painter.setPen(QColor("#b8aee6"))
+            sub_metrics = painter.fontMetrics()
+            shown_artist = sub_metrics.elidedText(artist, Qt.TextElideMode.ElideRight, max(10, text_rect.width()))
+            painter.drawText(text_rect.x(), text_rect.y() + metrics.ascent() + 4 + sub_metrics.ascent(), shown_artist)
+        else:
+            painter.drawText(text_rect.x(), text_rect.center().y() + metrics.ascent() // 2, shown_title)
+        if is_current and not item.icon().isNull():
+            item.icon().paint(painter, QRect(6, rect.center().y() - 6, 12, 12))
+        painter.restore()
+
+
 class QueuePanel(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("queuePanel")
-        self.setFixedWidth(240)
+        self.setMinimumWidth(264)
+        self.setMaximumWidth(380)
         self.setStyleSheet("background: #211d33; border-left: 1px solid #3d365e;")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 16, 10, 16)
@@ -141,7 +215,7 @@ class QueuePanel(QFrame):
         self.clear_btn.clicked.connect(self._on_clear_clicked)
         header_row.addWidget(self.clear_btn)
         layout.addLayout(header_row)
-        self.subtitle = QLabel("Up next — mirrors the Amazon page player")
+        self.subtitle = QLabel("Mirrors the Amazon page player")
         self.subtitle.setObjectName("queueSubtitle")
         self.subtitle.setStyleSheet("color: #8d84b8; font-size: 11px;")
         self.subtitle.setWordWrap(True)
@@ -174,6 +248,8 @@ class QueuePanel(QFrame):
         self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._show_context_menu)
+        self.list.setItemDelegate(_QueueDelegate(self, self.list))
+        self.list.setUniformItemSizes(True)
         self.list.installEventFilter(self)
         try:
             self.list.model().rowsMoved.connect(lambda *_a: self._after_reorder())

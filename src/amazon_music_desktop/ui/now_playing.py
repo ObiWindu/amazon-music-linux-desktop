@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 class _Bars(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(24)
+        self.setFixedHeight(14)
         self._phase = 0
         self._timer = QTimer(self)
         self._timer.setInterval(120)
@@ -51,8 +51,8 @@ class NowPlayingWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(4)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(2)
         self.label = QLabel("Not playing")
         self.label.setStyleSheet("color: #e8e4ff; font-size: 12px; font-weight: bold;")
         self.label.setWordWrap(True)

@@ -388,7 +388,7 @@ def test_responsive_collapses_sidebar_and_hides_queue_at_narrow_width(window):
     assert window.sidebar_frame.width() == 64  # icon-only below 820
     assert window.btn_home.text() == ""
     window._apply_responsive(1400)
-    assert window.sidebar_frame.width() == 180
+    assert window.sidebar_frame.width() == 200
     assert window.btn_home.text() == "Home"
 
 
@@ -397,7 +397,7 @@ def test_toggle_sidebar_collapses_and_expands(window):
     window.toggle_sidebar()
     assert window.sidebar_frame.width() == 64
     window.toggle_sidebar()
-    assert window.sidebar_frame.width() == 180
+    assert window.sidebar_frame.width() == 200
 
 
 def test_spec_shortcuts_registered(window):

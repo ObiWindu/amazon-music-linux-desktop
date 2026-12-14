@@ -152,16 +152,33 @@ class WebPage(QWebEnginePage):
         return None
 
 
-def _sidebar_button(text: str, tooltip: str) -> QPushButton:
+def _theme_icon(*names: str):
+    """First available freedesktop/KDE icon from *names*, else a null icon."""
+    from PySide6.QtGui import QIcon
+
+    for name in names:
+        icon = QIcon.fromTheme(name)
+        if not icon.isNull():
+            return icon
+    return QIcon()
+
+
+def _sidebar_button(text: str, tooltip: str, *icon_names: str) -> QPushButton:
+    """Sidebar nav button: theme icon + label, styled via #navButton QSS.
+
+    In the collapsed rail the label is blanked by _apply_sidebar_state
+    and the icon remains, with the tooltip carrying the name.
+    """
     b = QPushButton(text)
+    b.setObjectName("navButton")
     b.setToolTip(tooltip)
+    b.setAccessibleName(text)
     b.setFlat(True)
-    b.setStyleSheet(
-        "QPushButton { text-align: left; padding: 10px 14px; border: none; "
-        "border-radius: 8px; color: #e8e4ff; background: transparent; font-size: 13px; }"
-        "QPushButton:hover { background: #2e2847; }"
-        "QPushButton:checked { background: #7c6af7; color: white; }"
-    )
+    b.setMinimumHeight(36)
+    icon = _theme_icon(*icon_names) if icon_names else _theme_icon()
+    if not icon.isNull():
+        b.setIcon(icon)
+        b.setIconSize(QSize(18, 18))
     b.setCheckable(True)
     return b
 
@@ -242,7 +259,7 @@ class MainWindow(QMainWindow):
         sidebar = QFrame()
         self.sidebar_frame = sidebar
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(180)
+        sidebar.setFixedWidth(200)
         sidebar.setStyleSheet("background: #211d33; border-right: 1px solid #3d365e;")
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(10, 16, 10, 16)
@@ -269,14 +286,14 @@ class MainWindow(QMainWindow):
         self._sidebar_section_labels = [section_label("DISCOVER")]
         # Text-only labels: colorful emoji glyphs clash with the purple
         # theme (same rule as the vector transport icons in player_bar).
-        self.btn_home = _sidebar_button("Home", "Home")
-        self.btn_search = _sidebar_button("Search", "Search (Ctrl+F)")
+        self.btn_home = _sidebar_button("Home", "Home", "go-home")
+        self.btn_search = _sidebar_button("Search", "Search (Ctrl+F)", "system-search", "edit-find")
         sb_layout.addWidget(self.btn_home)
         sb_layout.addWidget(self.btn_search)
 
         self._sidebar_section_labels.append(section_label("YOUR MUSIC"))
-        self.btn_library = _sidebar_button("Library", "Library")
-        self.btn_playlists = _sidebar_button("Playlists", "Playlists — fetches and lists your playlists below")
+        self.btn_library = _sidebar_button("Library", "Library", "library", "folder-music")
+        self.btn_playlists = _sidebar_button("Playlists", "Playlists — fetches and lists your playlists below", "view-media-playlist", "folder-music")
         sb_layout.addWidget(self.btn_library)
         sb_layout.addWidget(self.btn_playlists)
 
@@ -289,7 +306,7 @@ class MainWindow(QMainWindow):
         self.playlist_list.setMaximumHeight(180)
         sb_layout.addWidget(self.playlist_list)
 
-        self.btn_favorites = _sidebar_button("Favorites", "Favorites")
+        self.btn_favorites = _sidebar_button("Favorites", "Favorites", "starred", "favorite")
         sb_layout.addWidget(self.btn_favorites)
 
         self.status_label = QLabel("")
@@ -299,9 +316,9 @@ class MainWindow(QMainWindow):
 
         sb_layout.addStretch()
 
-        self.btn_settings = _sidebar_button("Settings", "Settings")
-        self.btn_diagnostics = _sidebar_button("Diagnostics", "Diagnostics")
-        self.btn_queue = _sidebar_button("Queue", "Queue")
+        self.btn_settings = _sidebar_button("Settings", "Settings", "preferences-system", "settings")
+        self.btn_diagnostics = _sidebar_button("Diagnostics", "Diagnostics", "utilities-system-monitor", "dialog-information")
+        self.btn_queue = _sidebar_button("Queue", "Toggle queue panel (Ctrl+Shift+Q)", "view-list", "media-playlist")
         sb_layout.addWidget(self.btn_settings)
         sb_layout.addWidget(self.btn_diagnostics)
         sb_layout.addWidget(self.btn_queue)
@@ -349,32 +366,57 @@ class MainWindow(QMainWindow):
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
-        # Header bar: search affordance (Ctrl+F), sidebar toggle, settings.
+        # Slim header: sidebar toggle, centered search field, queue and
+        # settings ghost buttons. Branding lives in the sidebar only.
         header = QFrame()
         header.setObjectName("appHeader")
         header.setStyleSheet("background: #211d33; border-bottom: 1px solid #3d365e;")
         header_row = QHBoxLayout(header)
-        header_row.setContentsMargins(12, 6, 12, 6)
-        header_row.setSpacing(8)
+        header_row.setContentsMargins(8, 5, 8, 5)
+        header_row.setSpacing(6)
         self.btn_sidebar_toggle = QPushButton("Menu")
         self.btn_sidebar_toggle.setObjectName("sidebarToggleButton")
         self.btn_sidebar_toggle.setToolTip("Collapse or expand the sidebar (Ctrl+B)")
         self.btn_sidebar_toggle.setAccessibleName("Toggle sidebar")
+        toggle_icon = _theme_icon("sidebar-expand", "open-menu", "view-sidebar")
+        if not toggle_icon.isNull():
+            self.btn_sidebar_toggle.setIcon(toggle_icon)
+            self.btn_sidebar_toggle.setIconSize(QSize(18, 18))
         self.btn_sidebar_toggle.clicked.connect(self.toggle_sidebar)
         header_row.addWidget(self.btn_sidebar_toggle)
-        header_title = QLabel("Aurora Music")
-        header_title.setStyleSheet("color: #c4b5fd; font-size: 14px; font-weight: bold;")
-        header_row.addWidget(header_title)
         header_row.addStretch(1)
-        self.header_search_btn = QPushButton("Search…  (Ctrl+F)")
+        self.header_search_btn = QPushButton("Search Amazon Music…")
         self.header_search_btn.setObjectName("headerSearchButton")
         self.header_search_btn.setToolTip("Search Amazon Music (Ctrl+F)")
         self.header_search_btn.setAccessibleName("Search")
+        self.header_search_btn.setMinimumWidth(320)
+        self.header_search_btn.setMaximumWidth(560)
+        search_icon = _theme_icon("system-search", "edit-find")
+        if not search_icon.isNull():
+            self.header_search_btn.setIcon(search_icon)
+            self.header_search_btn.setIconSize(QSize(16, 16))
         self.header_search_btn.clicked.connect(self._focus_search)
-        header_row.addWidget(self.header_search_btn)
+        header_row.addWidget(self.header_search_btn, 2)
+        header_row.addStretch(1)
+        self.header_queue_btn = QPushButton("Queue")
+        self.header_queue_btn.setObjectName("headerQueueButton")
+        self.header_queue_btn.setCheckable(True)
+        self.header_queue_btn.setToolTip("Toggle queue panel (Ctrl+Shift+Q)")
+        self.header_queue_btn.setAccessibleName("Toggle queue panel")
+        queue_icon = _theme_icon("view-list", "media-playlist")
+        if not queue_icon.isNull():
+            self.header_queue_btn.setIcon(queue_icon)
+            self.header_queue_btn.setIconSize(QSize(18, 18))
+        self.header_queue_btn.clicked.connect(self.toggle_queue)
+        header_row.addWidget(self.header_queue_btn)
         self.header_settings_btn = QPushButton("Settings")
         self.header_settings_btn.setObjectName("headerSettingsButton")
         self.header_settings_btn.setToolTip("Settings (Ctrl+,)")
+        self.header_settings_btn.setAccessibleName("Open settings")
+        settings_icon = _theme_icon("preferences-system", "settings")
+        if not settings_icon.isNull():
+            self.header_settings_btn.setIcon(settings_icon)
+            self.header_settings_btn.setIconSize(QSize(18, 18))
         self.header_settings_btn.clicked.connect(self.show_settings)
         header_row.addWidget(self.header_settings_btn)
         outer_layout.addWidget(header)
@@ -566,7 +608,7 @@ class MainWindow(QMainWindow):
 
     def _sync_queue_toggles(self) -> None:
         visible = self.queue_panel.isVisible()
-        for btn in (getattr(self, "btn_queue", None),):
+        for btn in (getattr(self, "btn_queue", None), getattr(self, "header_queue_btn", None)):
             if btn is not None:
                 btn.blockSignals(True)
                 btn.setChecked(visible)
@@ -593,7 +635,7 @@ class MainWindow(QMainWindow):
         sidebar = getattr(self, "sidebar_frame", None)
         if sidebar is None:
             return
-        sidebar.setFixedWidth(64 if collapsed else 180)
+        sidebar.setFixedWidth(64 if collapsed else 200)
         buttons = (
             getattr(self, "btn_home", None), getattr(self, "btn_search", None),
             getattr(self, "btn_library", None), getattr(self, "btn_playlists", None),

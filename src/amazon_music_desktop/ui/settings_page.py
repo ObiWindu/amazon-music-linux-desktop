@@ -9,6 +9,7 @@ names are preserved from the previous flat form (main window wiring and
 
 from __future__ import annotations
 
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSpinBox,
     QStackedWidget,
@@ -28,10 +30,19 @@ from .. import __version__
 from ..services.configuration import REGION_LABELS, AppConfig
 
 
-def _page() -> tuple[QWidget, QFormLayout]:
+def _page(title: str) -> tuple[QWidget, QFormLayout]:
     widget = QWidget()
-    form = QFormLayout(widget)
-    form.setContentsMargins(16, 16, 16, 16)
+    layout = QVBoxLayout(widget)
+    layout.setContentsMargins(20, 16, 20, 16)
+    layout.setSpacing(14)
+    heading = QLabel(title)
+    heading.setObjectName("settingsPageTitle")
+    heading.setStyleSheet("font-size: 16px; font-weight: bold;")
+    layout.addWidget(heading)
+    form = QFormLayout()
+    form.setSpacing(10)
+    layout.addLayout(form)
+    layout.addStretch()
     return widget, form
 
 
@@ -50,7 +61,10 @@ class SettingsPage(QWidget):
         self.category_list.setFixedWidth(180)
         self.category_list.setAccessibleName("Settings categories")
         for name in self.CATEGORIES:
-            self.category_list.addItem(name)
+            item = QListWidgetItem(name)
+            item.setSizeHint(QSize(0, 36))
+            self.category_list.addItem(item)
+        self.category_list.setSpacing(2)
         self.category_list.setCurrentRow(0)
         root.addWidget(self.category_list)
 
@@ -62,7 +76,7 @@ class SettingsPage(QWidget):
         self.category_list.currentRowChanged.connect(self.stack.setCurrentIndex)
 
         # --- Appearance ---------------------------------------------------
-        appearance, appearance_form = _page()
+        appearance, appearance_form = _page("Appearance")
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(["system", "light", "dark"])
         self.theme_combo.setCurrentText(config.theme)
@@ -74,7 +88,7 @@ class SettingsPage(QWidget):
         self.stack.addWidget(appearance)
 
         # --- Playback -----------------------------------------------------
-        playback, playback_form = _page()
+        playback, playback_form = _page("Playback")
         self.width_spin = QSpinBox(); self.width_spin.setRange(640, 4096); self.width_spin.setValue(config.window_width)
         self.height_spin = QSpinBox(); self.height_spin.setRange(480, 4096); self.height_spin.setValue(config.window_height)
         playback_form.addRow("Window width", self.width_spin)
@@ -92,7 +106,7 @@ class SettingsPage(QWidget):
         self.stack.addWidget(playback)
 
         # --- Browser --------------------------------------------------------
-        browser, browser_form = _page()
+        browser, browser_form = _page("Browser")
         self.region_combo = QComboBox()
         for code, label in REGION_LABELS.items():
             self.region_combo.addItem(label, code)
@@ -114,7 +128,7 @@ class SettingsPage(QWidget):
         self.stack.addWidget(browser)
 
         # --- Desktop Integration -------------------------------------------
-        desktop, desktop_form = _page()
+        desktop, desktop_form = _page("Desktop Integration")
         self.tray_check = QCheckBox("Enable system tray"); self.tray_check.setChecked(config.tray_enabled)
         self.min_tray_check = QCheckBox("Minimize to tray"); self.min_tray_check.setChecked(config.minimize_to_tray)
         self.media_keys_check = QCheckBox("Enable media keys"); self.media_keys_check.setChecked(config.media_keys_enabled)
@@ -127,7 +141,7 @@ class SettingsPage(QWidget):
         self.stack.addWidget(desktop)
 
         # --- Diagnostics (advanced) -----------------------------------------
-        diagnostics, diagnostics_form = _page()
+        diagnostics, diagnostics_form = _page("Diagnostics")
         self.dev_diag_check = QCheckBox("Developer diagnostics"); self.dev_diag_check.setChecked(config.developer_diagnostics)
         self.verbosity_combo = QComboBox(); self.verbosity_combo.addItems(["info", "debug"]); self.verbosity_combo.setCurrentText(config.diagnostics_verbosity)
         diagnostics_form.addRow("", self.dev_diag_check)
@@ -168,10 +182,12 @@ class SettingsPage(QWidget):
         footer = QVBoxLayout()
         btns = QHBoxLayout()
         self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setDefault(True)
         self.reset_btn = QPushButton("Reset to defaults")
-        btns.addWidget(self.apply_btn)
-        btns.addWidget(self.reset_btn)
+        self.reset_btn.setStyleSheet("background: transparent; border: 1px solid #3d365e;")
         btns.addStretch()
+        btns.addWidget(self.reset_btn)
+        btns.addWidget(self.apply_btn)
         footer.addLayout(btns)
         self.status = QLabel("")
         footer.addWidget(self.status)
